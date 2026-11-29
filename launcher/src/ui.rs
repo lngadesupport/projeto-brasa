@@ -492,8 +492,8 @@ impl LauncherApp {
 }
 
 impl eframe::App for LauncherApp {
-    fn ui(&mut self, _ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        let ctx = frame.egui_ctx().clone();
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         self.poll_messages(&ctx);
         self.title_bar(&ctx);
 
