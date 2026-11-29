@@ -387,24 +387,51 @@ impl LauncherApp {
                 });
                 ui.add_space(20.0);
                 ui.horizontal(|ui| {
-                    let play = egui::Button::new(
-                        RichText::new("▶   JOGAR").size(12.0).strong().color(Color32::from_rgb(231, 212, 175)),
-                    )
-                    .min_size(Vec2::new(162.0, 44.0))
-                    .fill(Color32::from_rgb(68, 49, 29))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(161, 125, 73)));
-                    if ui.add_enabled(self.installation.installed && !self.busy, play).clicked() {
-                        self.play_game();
-                    }
+                    if self.installation.installed {
+                        let play = egui::Button::new(
+                            RichText::new("▶   JOGAR").size(12.0).strong().color(Color32::from_rgb(231, 212, 175)),
+                        )
+                        .min_size(Vec2::new(162.0, 44.0))
+                        .fill(Color32::from_rgb(68, 49, 29))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(161, 125, 73)));
+                        if ui.add_enabled(!self.busy, play).clicked() {
+                            self.play_game();
+                        }
 
-                    let update = egui::Button::new(
-                        RichText::new("VERIFICAR ATUALIZAÇÕES").size(9.0).color(Color32::from_rgb(188, 171, 143)),
-                    )
-                    .min_size(Vec2::new(180.0, 44.0))
-                    .fill(Color32::from_rgb(33, 29, 24))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(83, 68, 47)));
-                    if ui.add_enabled(!self.busy, update).clicked() {
-                        self.check_updates();
+                        let update = egui::Button::new(
+                            RichText::new("VERIFICAR ATUALIZAÇÕES").size(9.0).color(Color32::from_rgb(188, 171, 143)),
+                        )
+                        .min_size(Vec2::new(180.0, 44.0))
+                        .fill(Color32::from_rgb(33, 29, 24))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(83, 68, 47)));
+                        if ui.add_enabled(!self.busy, update).clicked() {
+                            self.check_updates();
+                        }
+                    } else {
+                        let install = egui::Button::new(
+                            RichText::new("INSTALAR JOGO").size(11.0).strong().color(Color32::from_rgb(231, 212, 175)),
+                        )
+                        .min_size(Vec2::new(190.0, 44.0))
+                        .fill(Color32::from_rgb(68, 49, 29))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(161, 125, 73)));
+                        if ui.add_enabled(!self.busy, install).clicked() {
+                            if self.installation.root.is_some() {
+                                self.check_updates();
+                            } else {
+                                self.tab = Tab::Settings;
+                                self.status = "Defina a pasta de destino e o manifesto nas configurações.".to_owned();
+                            }
+                        }
+
+                        let destination = egui::Button::new(
+                            RichText::new("CONFIGURAR DESTINO").size(9.0).color(Color32::from_rgb(188, 171, 143)),
+                        )
+                        .min_size(Vec2::new(180.0, 44.0))
+                        .fill(Color32::from_rgb(33, 29, 24))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(83, 68, 47)));
+                        if ui.add(destination).clicked() {
+                            self.tab = Tab::Settings;
+                        }
                     }
                 });
 
