@@ -126,7 +126,15 @@ impl LauncherApp {
         self.status = "Preparando atualização diferencial…".to_owned();
         let core = self.core.clone();
         let tx = self.tx.clone();
-        let progress_tx = tx.clone();
+        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
+        let progress_to_ui = tx.clone();
+        self.runtime.spawn(async move {
+            while let Some(progress) = progress_rx.recv().await {
+                if progress_to_ui.send(UiMessage::Progress(progress)).is_err() {
+                    break;
+                }
+            }
+        });
         self.runtime.spawn(async move {
             let result = core.install_updates(progress_tx).await.map_err(|error| error.to_string());
             let _ = tx.send(UiMessage::InstallComplete(result));
