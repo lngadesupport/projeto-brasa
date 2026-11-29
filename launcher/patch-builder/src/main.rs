@@ -84,6 +84,12 @@ fn main() -> Result<()> {
     validate_args(&args)?;
     let chunks_dir = args.output.join("chunks");
     fs::create_dir_all(&chunks_dir)?;
+    let canonical_input = args.input.canonicalize()?;
+    let canonical_output = args.output.canonicalize()?;
+    ensure!(
+        !canonical_output.starts_with(&canonical_input),
+        "A pasta de publicação não pode ficar dentro da build de entrada"
+    );
 
     let previous_manifest_path = args.output.join("manifest.json");
     let previous_hashes = read_previous_hashes(&previous_manifest_path)?;
@@ -229,6 +235,10 @@ fn validate_args(args: &Args) -> Result<()> {
     ensure!(!args.version.trim().is_empty(), "Informe --version");
     let base = url::Url::parse(&args.base_url).context("--base-url inválida")?;
     ensure!(base.scheme() == "https", "--base-url precisa usar HTTPS");
+    ensure!(
+        args.average_chunk_size.is_power_of_two(),
+        "--average-chunk-size precisa ser potência de dois"
+    );
     ensure!(
         args.min_chunk_size >= 64 * 1024
             && args.min_chunk_size <= args.average_chunk_size
