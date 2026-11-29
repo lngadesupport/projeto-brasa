@@ -1,0 +1,10 @@
+target/
+**/target/
+dist/
+node_modules/
+.env
+*.db
+*.db-shm
+*.db-wal
+*.tmp
+*.bak
