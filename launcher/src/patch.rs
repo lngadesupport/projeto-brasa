@@ -154,13 +154,16 @@ impl PatchEngine {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let all_unique: HashSet<String> = changed.iter()
-            .flat_map(|file| file.chunks.iter().cloned()).collect();
-        let total_chunks: usize = changed.iter().map(|file| file.chunks.len()).sum();
+        let total_chunks: usize = changed.iter()
+            .map(|file| file.chunks.iter().collect::<HashSet<_>>().len())
+            .sum();
         let total_compressed_bytes: u64 = changed.iter()
-            .flat_map(|file| file.chunks.iter())
-            .filter_map(|hash| chunk_map.get(hash))
-            .map(|chunk| chunk.compressed_size)
+            .map(|file| {
+                file.chunks.iter().collect::<HashSet<_>>().into_iter()
+                    .filter_map(|hash| chunk_map.get(*hash))
+                    .map(|chunk| chunk.compressed_size)
+                    .sum::<u64>()
+            })
             .sum();
         let received_chunks = Arc::new(AtomicUsize::new(0));
         let received_bytes = Arc::new(AtomicU64::new(0));
@@ -326,6 +329,26 @@ fn validate_relative_path(value: &str) -> Result<()> {
     Ok(())
 }
 
+fn read_target(root: &Path, relative: &str) -> Result<PathBuf> {
+    validate_relative_path(relative)?;
+    let target = root.join(relative);
+    let mut cursor = root.to_path_buf();
+    if let Some(parent) = Path::new(relative).parent() {
+        for component in parent.components() {
+            if let Component::Normal(part) = component {
+                cursor.push(part);
+                if !cursor.exists() {
+                    break;
+                }
+                let resolved = cursor.canonicalize()?;
+                ensure!(resolved.starts_with(root), "Caminho tenta sair da pasta do jogo");
+                cursor = resolved;
+            }
+        }
+    }
+    Ok(target)
+}
+
 fn safe_target(root: &Path, relative: &str) -> Result<PathBuf> {
     validate_relative_path(relative)?;
     let target = root.join(relative);
@@ -350,7 +373,7 @@ fn safe_target(root: &Path, relative: &str) -> Result<PathBuf> {
 }
 
 fn local_file_matches(root: &Path, file: &ManifestFile, chunking: &Chunking) -> Result<bool> {
-    let target = safe_target(root, &file.path)?;
+    let target = read_target(root, &file.path)?;
     if !target.is_file() {
         return Ok(false);
     }
