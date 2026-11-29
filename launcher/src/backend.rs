@@ -124,6 +124,16 @@ impl LauncherCore {
         &self,
         progress: UnboundedSender<PatchProgress>,
     ) -> Result<()> {
+        {
+            let mut child_slot = self.child.lock()
+                .map_err(|_| anyhow::anyhow!("Supervisor do jogo indisponível"))?;
+            if let Some(child) = child_slot.as_mut() {
+                match child.try_wait()? {
+                    None => bail!("Feche o jogo antes de instalar uma atualização."),
+                    Some(_) => *child_slot = None,
+                }
+            }
+        }
         let settings = self.settings()?;
         let address = settings.manifest_url;
         ensure!(!address.is_empty(), "Configure o endereço do manifesto nas configurações");
