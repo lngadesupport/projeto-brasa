@@ -1,0 +1,60 @@
+name: Native Rust Launcher
+
+on:
+  push:
+    branches:
+      - main
+      - "feature/**"
+    paths:
+      - "launcher/**"
+      - ".github/workflows/launcher-windows.yml"
+  pull_request:
+    paths:
+      - "launcher/**"
+      - ".github/workflows/launcher-windows.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            launcher -> target
+            launcher/patch-builder -> target
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path launcher/Cargo.toml --all -- --check
+
+      - name: Check launcher
+        run: cargo check --manifest-path launcher/Cargo.toml --all-targets
+
+      - name: Build launcher
+        run: cargo build --manifest-path launcher/Cargo.toml --release
+
+      - name: Check patch-builder
+        run: cargo check --manifest-path launcher/patch-builder/Cargo.toml --all-targets
+
+      - name: Build patch-builder
+        run: cargo build --manifest-path launcher/patch-builder/Cargo.toml --release
+
+      - name: Upload Windows executables
+        uses: actions/upload-artifact@v4
+        with:
+          name: ashen-fall-rust-launcher-windows
+          path: |
+            launcher/target/release/ashen-fall-launcher.exe
+            launcher/patch-builder/target/release/patch-builder.exe
+          if-no-files-found: error
