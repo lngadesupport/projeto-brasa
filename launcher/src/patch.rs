@@ -100,27 +100,35 @@ impl PatchEngine {
         let root = install_root.canonicalize().context("A pasta do jogo não existe")?;
         ensure!(root.is_dir(), "A pasta do jogo não é um diretório");
 
-        let results: Vec<Result<bool>> = manifest.files.par_iter()
-            .map(|entry| local_file_matches(&root, entry, &manifest.chunking))
+        let chunk_map: HashMap<String, ManifestChunk> = manifest.chunks.iter()
+            .cloned()
+            .map(|chunk| (chunk.hash.clone(), chunk))
             .collect();
+        let results: Vec<Result<(bool, HashSet<String>)>> = manifest.files.par_iter()
+            .map(|entry| collect_missing_file_chunks(
+                &root,
+                entry,
+                &manifest.chunking,
+                &chunk_map,
+                &self.store,
+            ))
+            .collect();
+
         let mut missing_hashes = HashSet::new();
         let mut changed_files = 0usize;
         let mut unchanged_files = 0usize;
-
-        for (file, result) in manifest.files.iter().zip(results) {
-            if result? {
+        for result in results {
+            let (matches, missing) = result?;
+            if matches {
                 unchanged_files += 1;
             } else {
                 changed_files += 1;
-                missing_hashes.extend(file.chunks.iter().cloned());
             }
+            missing_hashes.extend(missing);
         }
 
-        let chunk_map: HashMap<&str, &ManifestChunk> = manifest.chunks.iter()
-            .map(|chunk| (chunk.hash.as_str(), chunk))
-            .collect();
         let download_bytes = missing_hashes.iter()
-            .filter_map(|hash| chunk_map.get(hash.as_str()))
+            .filter_map(|hash| chunk_map.get(hash))
             .map(|chunk| chunk.compressed_size)
             .sum();
 
@@ -154,22 +162,33 @@ impl PatchEngine {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let total_chunks: usize = changed.iter()
-            .map(|file| file.chunks.iter().collect::<HashSet<_>>().len())
-            .sum();
-        let total_compressed_bytes: u64 = changed.iter()
-            .map(|file| {
-                file.chunks.iter().collect::<HashSet<_>>().into_iter()
-                    .filter_map(|hash| chunk_map.get(hash))
-                    .map(|chunk| chunk.compressed_size)
-                    .sum::<u64>()
-            })
+        let mut planned_downloads = HashSet::new();
+        for entry in &changed {
+            let local = local_chunk_map(&root, entry, &manifest.chunking)?;
+            for hash in entry.chunks.iter().collect::<HashSet<_>>() {
+                let available_locally = local.as_ref()
+                    .is_some_and(|chunks| chunks.ranges.contains_key(hash));
+                if available_locally {
+                    continue;
+                }
+                let meta = chunk_map.get(hash)
+                    .ok_or_else(|| anyhow!("Chunk {hash} não está no manifesto"))?;
+                if !cached_chunk_is_valid(&self.store, meta) {
+                    planned_downloads.insert(hash.clone());
+                }
+            }
+        }
+        let total_chunks = planned_downloads.len();
+        let total_compressed_bytes: u64 = planned_downloads.iter()
+            .filter_map(|hash| chunk_map.get(hash))
+            .map(|chunk| chunk.compressed_size)
             .sum();
         let received_chunks = Arc::new(AtomicUsize::new(0));
         let received_bytes = Arc::new(AtomicU64::new(0));
 
         for entry in changed {
             let safe_target = safe_target(&root, &entry.path)?;
+            let local_chunks = local_chunk_map(&root, entry, &manifest.chunking)?;
             let client = self.client.clone();
             let cache_store = self.store.clone();
             let chunks = chunk_map.clone();
@@ -180,7 +199,18 @@ impl PatchEngine {
             let current_file = entry.path.clone();
 
             let unique_file_chunks: HashSet<String> = entry.chunks.iter().cloned().collect();
-            let _downloaded_hashes: Vec<String> = futures_util::stream::iter(unique_file_chunks)
+            let downloads_needed: Vec<String> = unique_file_chunks.into_iter()
+                .filter(|hash| {
+                    let available_locally = local_chunks.as_ref()
+                        .is_some_and(|local| local.ranges.contains_key(hash));
+                    if available_locally {
+                        return false;
+                    }
+                    chunk_map.get(hash)
+                        .is_some_and(|meta| !cached_chunk_is_valid(&self.store, meta))
+                })
+                .collect();
+            let _downloaded_hashes: Vec<String> = futures_util::stream::iter(downloads_needed)
                 .map(|hash| {
                     let client = client.clone();
                     let store = cache_store.clone();
@@ -227,6 +257,24 @@ impl PatchEngine {
 
             let mut assembled_size = 0u64;
             for hash in &entry.chunks {
+                if let Some(local) = &local_chunks {
+                    if let Some((offset, length)) = local.ranges.get(hash) {
+                        let mapped = local.mmap.as_ref()
+                            .ok_or_else(|| anyhow!("Mapeamento local ausente para chunk {hash}"))?;
+                        let raw = &mapped[*offset..(*offset + *length)];
+                        let meta = chunk_map.get(hash)
+                            .ok_or_else(|| anyhow!("Chunk ausente durante reconstrução: {hash}"))?;
+                        ensure!(raw.len() as u64 == meta.size, "Tamanho do chunk local divergente: {hash}");
+                        ensure!(
+                            blake3::hash(raw).to_hex().as_str() == *hash,
+                            "Hash BLAKE3 inválido no arquivo local: {hash}"
+                        );
+                        output.write_all(raw).await?;
+                        assembled_size = assembled_size.saturating_add(raw.len() as u64);
+                        continue;
+                    }
+                }
+
                 let meta = chunk_map.get(hash)
                     .ok_or_else(|| anyhow!("Chunk ausente durante reconstrução: {hash}"))?;
                 let compressed_path = self.store.cached_chunk_path(hash);
@@ -437,17 +485,31 @@ fn safe_target(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(target)
 }
 
-fn local_file_matches(root: &Path, file: &ManifestFile, chunking: &Chunking) -> Result<bool> {
+struct LocalChunkMap {
+    size: u64,
+    mmap: Option<Mmap>,
+    ordered_hashes: Vec<String>,
+    ranges: HashMap<String, (usize, usize)>,
+}
+
+fn local_chunk_map(
+    root: &Path,
+    file: &ManifestFile,
+    chunking: &Chunking,
+) -> Result<Option<LocalChunkMap>> {
     let target = read_target(root, &file.path)?;
     if !target.is_file() {
-        return Ok(false);
+        return Ok(None);
     }
+
     let metadata = fs::metadata(&target)?;
-    if metadata.len() != file.size {
-        return Ok(false);
-    }
-    if file.size == 0 {
-        return Ok(file.chunks.is_empty());
+    if metadata.len() == 0 {
+        return Ok(Some(LocalChunkMap {
+            size: 0,
+            mmap: None,
+            ordered_hashes: Vec::new(),
+            ranges: HashMap::new(),
+        }));
     }
 
     let handle = File::open(&target)?;
@@ -463,10 +525,75 @@ fn local_file_matches(root: &Path, file: &ManifestFile, chunking: &Chunking) -> 
 
     let hashes: Vec<String> = ranges
         .par_iter()
-        .map(|(offset, length)| blake3::hash(&mapped[*offset..(*offset + *length)]).to_hex().to_string())
+        .map(|(offset, length)| {
+            blake3::hash(&mapped[*offset..(*offset + *length)]).to_hex().to_string()
+        })
         .collect();
 
-    Ok(hashes == file.chunks)
+    let mut range_map = HashMap::with_capacity(hashes.len());
+    for ((offset, length), hash) in ranges.iter().zip(hashes.iter()) {
+        range_map.entry(hash.clone()).or_insert((*offset, *length));
+    }
+
+    Ok(Some(LocalChunkMap {
+        size: metadata.len(),
+        mmap: Some(mapped),
+        ordered_hashes: hashes,
+        ranges: range_map,
+    }))
+}
+
+fn local_file_matches(root: &Path, file: &ManifestFile, chunking: &Chunking) -> Result<bool> {
+    let Some(local) = local_chunk_map(root, file, chunking)? else {
+        return Ok(false);
+    };
+    Ok(local.size == file.size && local.ordered_hashes == file.chunks)
+}
+
+fn collect_missing_file_chunks(
+    root: &Path,
+    file: &ManifestFile,
+    chunking: &Chunking,
+    chunk_map: &HashMap<String, ManifestChunk>,
+    store: &Store,
+) -> Result<(bool, HashSet<String>)> {
+    let local = local_chunk_map(root, file, chunking)?;
+    let exact_match = local.as_ref()
+        .is_some_and(|chunks| chunks.size == file.size && chunks.ordered_hashes == file.chunks);
+    let mut missing = HashSet::new();
+
+    for hash in &file.chunks {
+        let exists_locally = local.as_ref()
+            .is_some_and(|chunks| chunks.ranges.contains_key(hash));
+        if exists_locally {
+            continue;
+        }
+
+        let meta = chunk_map.get(hash)
+            .ok_or_else(|| anyhow!("Chunk {hash} não está no manifesto"))?;
+        if !cached_chunk_is_valid(store, meta) {
+            missing.insert(hash.clone());
+        }
+    }
+
+    Ok((exact_match, missing))
+}
+
+fn cached_chunk_is_valid(store: &Store, meta: &ManifestChunk) -> bool {
+    let path = store.cached_chunk_path(&meta.hash);
+    let Ok(metadata) = fs::metadata(&path) else {
+        return false;
+    };
+    if metadata.len() == 0 || metadata.len() > 10 * 1024 * 1024 {
+        return false;
+    }
+    let Ok(compressed) = fs::read(path) else {
+        return false;
+    };
+    let Ok(raw) = decode_chunk(&compressed, meta.size) else {
+        return false;
+    };
+    blake3::hash(&raw).to_hex().as_str() == meta.hash
 }
 
 fn temporary_file_path(target: &Path) -> PathBuf {
