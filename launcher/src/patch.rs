@@ -10,7 +10,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
     sync::{Arc, atomic::{AtomicU64, AtomicUsize, Ordering}},
     time::Duration,
@@ -246,11 +246,15 @@ async fn obtain_chunk(
     meta: &ManifestChunk,
 ) -> Result<Vec<u8>> {
     if cache_path.is_file() {
-        if let Ok(compressed) = tokio::fs::read(cache_path).await {
-            if let Ok(raw) = zstd::stream::decode_all(&compressed[..]) {
-                if raw.len() as u64 == meta.size && blake3::hash(&raw).to_hex().as_str() == meta.hash {
-                    store.mark_chunk_verified(&meta.hash, meta.size)?;
-                    return Ok(raw);
+        let cache_is_bounded = tokio::fs::metadata(cache_path).await
+            .is_ok_and(|metadata| metadata.len() <= meta.compressed_size);
+        if cache_is_bounded {
+            if let Ok(compressed) = tokio::fs::read(cache_path).await {
+                if let Ok(raw) = decode_chunk(&compressed, meta.size) {
+                    if blake3::hash(&raw).to_hex().as_str() == meta.hash {
+                        store.mark_chunk_verified(&meta.hash, meta.size)?;
+                        return Ok(raw);
+                    }
                 }
             }
         }
@@ -263,15 +267,23 @@ async fn obtain_chunk(
 
     let response = client.get(url).send().await.context("Falha ao conectar ao CDN")?;
     ensure!(response.status().is_success(), "Download do chunk falhou: HTTP {}", response.status());
-    let compressed = response.bytes().await.context("Falha ao receber chunk")?;
+    let mut response_stream = response.bytes_stream();
+    let mut compressed = Vec::with_capacity(meta.compressed_size as usize);
+    while let Some(part) = response_stream.next().await {
+        let part = part.context("Falha ao receber chunk")?;
+        ensure!(
+            (compressed.len() + part.len()) as u64 <= meta.compressed_size,
+            "Servidor enviou mais bytes que o manifesto declarou"
+        );
+        compressed.extend_from_slice(&part);
+    }
     ensure!(
         compressed.len() as u64 == meta.compressed_size,
         "Tamanho comprimido divergente para {}",
         meta.hash
     );
 
-    let raw = zstd::stream::decode_all(&compressed[..]).context("Chunk Zstandard inválido")?;
-    ensure!(raw.len() as u64 == meta.size, "Tamanho descomprimido divergente");
+    let raw = decode_chunk(&compressed, meta.size)?;
     ensure!(blake3::hash(&raw).to_hex().as_str() == meta.hash, "Hash BLAKE3 inválido para {}", meta.hash);
 
     let mut temp_name = OsString::from(meta.hash.as_str());
@@ -291,6 +303,17 @@ async fn obtain_chunk(
     Ok(raw)
 }
 
+fn decode_chunk(compressed: &[u8], expected_size: u64) -> Result<Vec<u8>> {
+    ensure!(expected_size <= 8 * 1024 * 1024, "Chunk excede o limite descomprimido");
+    let decoder = zstd::stream::read::Decoder::new(compressed)
+        .context("Chunk Zstandard inválido")?;
+    let mut limited = decoder.take(expected_size.saturating_add(1));
+    let mut raw = Vec::with_capacity(expected_size as usize);
+    limited.read_to_end(&mut raw)?;
+    ensure!(raw.len() as u64 == expected_size, "Tamanho descomprimido divergente");
+    Ok(raw)
+}
+
 fn validate_manifest(manifest: &Manifest) -> Result<()> {
     ensure!(manifest.schema == 1, "Versão do manifesto não suportada");
     ensure!(!manifest.version.trim().is_empty(), "Versão do jogo ausente");
@@ -303,18 +326,35 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
         "Parâmetros de chunking fora dos limites"
     );
     let mut hashes = HashSet::new();
+    let mut chunk_sizes = HashMap::new();
     for chunk in &manifest.chunks {
-        ensure!(chunk.hash.len() == 64 && chunk.hash.bytes().all(|b| b.is_ascii_hexdigit()), "Hash BLAKE3 malformado");
+        ensure!(
+            chunk.hash.len() == 64
+                && chunk.hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "Hash BLAKE3 malformado ou não canônico"
+        );
         ensure!(hashes.insert(chunk.hash.as_str()), "Chunk duplicado no manifesto");
-        ensure!(chunk.size > 0 && chunk.compressed_size > 0, "Chunk com tamanho inválido");
+        ensure!(
+            chunk.size > 0
+                && chunk.size <= manifest.chunking.max_size as u64
+                && chunk.compressed_size > 0
+                && chunk.compressed_size <= 10 * 1024 * 1024,
+            "Chunk excede os limites de tamanho"
+        );
         let url = url::Url::parse(&chunk.url).context("URL de chunk inválida")?;
         ensure!(url.scheme() == "https", "Todas as URLs de chunks devem usar HTTPS");
+        chunk_sizes.insert(chunk.hash.as_str(), chunk.size);
     }
+    let mut file_paths = HashSet::new();
     for file in &manifest.files {
         validate_relative_path(&file.path)?;
+        ensure!(file_paths.insert(file.path.to_lowercase()), "Caminho de arquivo duplicado no manifesto");
+        let mut reconstructed_size = 0u64;
         for hash in &file.chunks {
             ensure!(hashes.contains(hash.as_str()), "Arquivo referencia chunk ausente: {hash}");
+            reconstructed_size = reconstructed_size.saturating_add(*chunk_sizes.get(hash.as_str()).unwrap_or(&0));
         }
+        ensure!(reconstructed_size == file.size, "Soma dos chunks não corresponde ao tamanho de {}", file.path);
     }
     Ok(())
 }
@@ -442,4 +482,49 @@ fn atomic_install(target: &Path, bytes: &[u8]) -> Result<()> {
         fs::rename(&temp, target)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_parent_traversal() {
+        assert!(validate_relative_path("../outside.exe").is_err());
+        assert!(validate_relative_path("data/../../outside.exe").is_err());
+        #[cfg(windows)]
+        assert!(validate_relative_path(r"..\outside.exe").is_err());
+    }
+
+    #[test]
+    fn accepts_nested_relative_path() {
+        assert!(validate_relative_path("Data/Maps/ashen.pak").is_ok());
+    }
+
+    #[test]
+    fn rejects_oversized_manifest_chunks() {
+        let hash = "a".repeat(64);
+        let manifest = Manifest {
+            schema: 1,
+            version: "1.0.0".to_owned(),
+            chunking: Chunking {
+                algorithm: "fastcdc-v2020".to_owned(),
+                min_size: 64 * 1024,
+                average_size: 256 * 1024,
+                max_size: 1024 * 1024,
+            },
+            files: vec![ManifestFile {
+                path: "Data/file.bin".to_owned(),
+                size: 1024 * 1024 + 1,
+                chunks: vec![hash.clone()],
+            }],
+            chunks: vec![ManifestChunk {
+                hash,
+                size: 1024 * 1024 + 1,
+                compressed_size: 1024,
+                url: "https://cdn.example.com/chunk.zst".to_owned(),
+            }],
+        };
+        assert!(validate_manifest(&manifest).is_err());
+    }
 }
