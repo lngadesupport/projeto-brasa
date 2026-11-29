@@ -651,6 +651,7 @@ impl eframe::App for LauncherApp {
 
         if self.settings_open {
             let mut open = self.settings_open;
+            let mut close_requested = false;
             egui::Window::new("CONFIGURAÇÕES")
                 .id(egui::Id::new("ashen-settings-dialog"))
                 .open(&mut open)
@@ -687,13 +688,13 @@ impl eframe::App for LauncherApp {
                             self.save_settings();
                         }
                         if ui.button("FECHAR").clicked() {
-                            open = false;
+                            close_requested = true;
                         }
                         ui.label(RichText::new(&self.status).size(10.0)
                             .color(Color32::from_rgb(166, 145, 116)));
                     });
                 });
-            self.settings_open = open;
+            self.settings_open = open && !close_requested;
         }
 
         if self.busy {
