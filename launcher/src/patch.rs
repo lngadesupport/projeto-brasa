@@ -1,5 +1,5 @@
 use crate::storage::Store;
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use fastcdc::v2020::FastCDC;
 use futures_util::{StreamExt, TryStreamExt};
 use memmap2::Mmap;
@@ -9,13 +9,13 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    fs::{self, File},
+    io::Read,
     path::{Component, Path, PathBuf},
     sync::{Arc, atomic::{AtomicU64, AtomicUsize, Ordering}},
     time::Duration,
 };
-use tokio::sync::{Semaphore, mpsc::UnboundedSender};
+use tokio::{io::AsyncWriteExt, sync::{Semaphore, mpsc::UnboundedSender}};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Chunking {
@@ -180,7 +180,7 @@ impl PatchEngine {
             let current_file = entry.path.clone();
 
             let unique_file_chunks: HashSet<String> = entry.chunks.iter().cloned().collect();
-            let raw_chunks: HashMap<String, Vec<u8>> = futures_util::stream::iter(unique_file_chunks)
+            let _downloaded_hashes: Vec<String> = futures_util::stream::iter(unique_file_chunks)
                 .map(|hash| {
                     let client = client.clone();
                     let store = cache_store.clone();
@@ -196,7 +196,7 @@ impl PatchEngine {
                             .ok_or_else(|| anyhow!("Chunk {hash} não está no manifesto"))?
                             .clone();
                         let cache_path = store.cached_chunk_path(&hash);
-                        let raw = obtain_chunk(&client, &store, &cache_path, &meta).await?;
+                        let _validated_raw = obtain_chunk(&client, &store, &cache_path, &meta).await?;
                         let completed = chunks_done.fetch_add(1, Ordering::Relaxed) + 1;
                         let received = bytes_done.fetch_add(meta.compressed_size, Ordering::Relaxed) + meta.compressed_size;
                         let _ = progress.send(PatchProgress {
@@ -206,27 +206,52 @@ impl PatchEngine {
                             total_compressed_bytes,
                             current_file,
                         });
-                        Ok::<(String, Vec<u8>), anyhow::Error>((hash, raw))
+                        Ok::<String, anyhow::Error>(hash)
                     }
                 })
                 .buffered(8)
                 .try_collect()
                 .await?;
 
-            let capacity = raw_chunks.values().map(Vec::len).sum();
-            let mut assembled = Vec::with_capacity(capacity);
-            for hash in &entry.chunks {
-                let raw = raw_chunks.get(hash)
-                    .ok_or_else(|| anyhow!("Chunk ausente durante reconstrução: {hash}"))?;
-                assembled.extend_from_slice(raw);
+            let temp_path = temporary_file_path(&safe_target);
+            if temp_path.exists() {
+                fs::remove_file(&temp_path)?;
             }
+            let mut cleanup = TempFileCleanup::new(temp_path.clone());
+            let mut output = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+                .await
+                .context("Não foi possível criar arquivo temporário para a atualização")?;
+
+            let mut assembled_size = 0u64;
+            for hash in &entry.chunks {
+                let meta = chunk_map.get(hash)
+                    .ok_or_else(|| anyhow!("Chunk ausente durante reconstrução: {hash}"))?;
+                let compressed_path = self.store.cached_chunk_path(hash);
+                let compressed = tokio::fs::read(&compressed_path).await
+                    .with_context(|| format!("Chunk validado não está no cache: {hash}"))?;
+                let raw = decode_chunk(&compressed, meta.size)?;
+                ensure!(
+                    blake3::hash(&raw).to_hex().as_str() == *hash,
+                    "Hash BLAKE3 inválido durante reconstrução: {hash}"
+                );
+                output.write_all(&raw).await?;
+                assembled_size = assembled_size.saturating_add(raw.len() as u64);
+            }
+
             ensure!(
-                assembled.len() as u64 == entry.size,
+                assembled_size == entry.size,
                 "Tamanho reconstruído divergente para {}",
                 entry.path
             );
+            output.flush().await?;
+            output.sync_all().await?;
+            drop(output);
 
-            atomic_install(&safe_target, &assembled)?;
+            atomic_replace_from_temp(&temp_path, &safe_target)?;
+            cleanup.disarm();
             let _ = progress_tx.send(PatchProgress {
                 current_chunk: received_chunks.load(Ordering::Relaxed).min(total_chunks),
                 total_chunks,
@@ -444,42 +469,58 @@ fn local_file_matches(root: &Path, file: &ManifestFile, chunking: &Chunking) -> 
     Ok(hashes == file.chunks)
 }
 
-fn atomic_install(target: &Path, bytes: &[u8]) -> Result<()> {
+fn temporary_file_path(target: &Path) -> PathBuf {
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".ashen-{}.tmp", std::process::id()));
+    target.with_file_name(name)
+}
+
+struct TempFileCleanup {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn atomic_replace_from_temp(temp: &Path, target: &Path) -> Result<()> {
     let parent = target.parent().context("Arquivo sem diretório pai")?;
     fs::create_dir_all(parent)?;
-    let mut temp_name = target.file_name().unwrap_or_default().to_os_string();
-    temp_name.push(format!(".ashen-{}.tmp", std::process::id()));
-    let temp = parent.join(temp_name);
-    let mut output = OpenOptions::new().write(true).create_new(true).open(&temp)
-        .or_else(|error| {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                let _ = fs::remove_file(&temp);
-                OpenOptions::new().write(true).create_new(true).open(&temp)
-            } else {
-                Err(error)
-            }
-        })?;
-    output.write_all(bytes)?;
-    output.sync_all()?;
-    drop(output);
 
     if target.exists() {
         let mut backup_name = target.file_name().unwrap_or_default().to_os_string();
         backup_name.push(format!(".ashen-{}.bak", std::process::id()));
         let backup = parent.join(backup_name);
+        if backup.exists() {
+            fs::remove_file(&backup)?;
+        }
         fs::rename(target, &backup)?;
-        match fs::rename(&temp, target) {
+        match fs::rename(temp, target) {
             Ok(()) => {
                 let _ = fs::remove_file(backup);
             }
             Err(error) => {
                 let _ = fs::rename(backup, target);
-                let _ = fs::remove_file(temp);
                 return Err(error.into());
             }
         }
     } else {
-        fs::rename(&temp, target)?;
+        fs::rename(temp, target)?;
     }
     Ok(())
 }
