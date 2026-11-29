@@ -558,37 +558,35 @@ impl eframe::App for LauncherApp {
         let ctx = ui.ctx().clone();
         self.poll_messages(&ctx);
 
+        // A arte 1280×714 enviada pelo usuário é a interface visual completa.
+        // Mantemos sua proporção e encaixamos a imagem inteira na janela.
         let screen = ui.max_rect();
-        let painter = ui.painter();
-        painter.rect_filled(screen, 0.0, Color32::from_rgb(8, 7, 6));
-        paint_architectural_border(ui);
-        paint_home_dashboard(
-            ui,
-            screen,
-            self.installation.installed,
-            self.busy,
-            &self.status,
-            self.patch_progress.as_ref(),
-            self.update_report.as_ref(),
-        );
-        paint_native_controls(
-            ui,
-            screen,
-            self.installation.installed,
-            self.busy,
-            self.update_report.as_ref(),
+        ui.painter().rect_filled(screen, 0.0, Color32::BLACK);
+        let source_size = self.shell.size_vec2();
+        let scale = (screen.width() / source_size.x)
+            .min(screen.height() / source_size.y);
+        let image_size = source_size * scale;
+        let image_bounds = Rect::from_center_size(screen.center(), image_size);
+        ui.painter().image(
+            self.shell.id(),
+            image_bounds,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
         );
 
-        // A arte enviada já contém a janela inteira. As respostas invisíveis
-        // ficam alinhadas sobre os controles gravados na própria imagem.
-        let drag_area = shell_zone(screen, 0.12, 0.10, 0.62, 0.72);
-        let drag = ui.interact(drag_area, egui::Id::new("ashen-shell-drag"), Sense::drag());
+        // Área estreita para arrastar a janela, sem cobrir os botões da arte.
+        let drag = ui.interact(
+            shell_zone(image_bounds, 0.14, 0.035, 0.66, 0.055),
+            egui::Id::new("ashen-shell-drag"),
+            Sense::drag(),
+        );
         if drag.drag_started_by(egui::PointerButton::Primary) {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
 
+        // Engrenagem original: abre somente as configurações necessárias.
         let gear = ui.interact(
-            shell_zone(screen, 0.025, 0.045, 0.085, 0.145),
+            shell_zone(image_bounds, 0.025, 0.045, 0.085, 0.145),
             egui::Id::new("ashen-shell-settings"),
             Sense::click(),
         );
@@ -596,8 +594,9 @@ impl eframe::App for LauncherApp {
             self.settings_open = true;
         }
 
+        // Botão que já está desenhado na imagem completa.
         let update = ui.interact(
-            shell_zone(screen, 0.765, 0.715, 0.205, 0.09),
+            shell_zone(image_bounds, 0.765, 0.708, 0.205, 0.085),
             egui::Id::new("ashen-shell-update"),
             Sense::click(),
         );
@@ -609,8 +608,9 @@ impl eframe::App for LauncherApp {
             }
         }
 
+        // Botão Jogar original, sem redesenhar a sua aparência.
         let play = ui.interact(
-            shell_zone(screen, 0.755, 0.80, 0.225, 0.17),
+            shell_zone(image_bounds, 0.755, 0.795, 0.225, 0.18),
             egui::Id::new("ashen-shell-play"),
             Sense::click(),
         );
@@ -623,8 +623,9 @@ impl eframe::App for LauncherApp {
             }
         }
 
+        // Controles de janela posicionados exatamente sobre os ícones da arte.
         let minimize = ui.interact(
-            shell_zone(screen, 0.86, 0.045, 0.033, 0.065),
+            shell_zone(image_bounds, 0.856, 0.047, 0.032, 0.064),
             egui::Id::new("ashen-shell-minimize"),
             Sense::click(),
         );
@@ -633,7 +634,7 @@ impl eframe::App for LauncherApp {
         }
 
         let maximize = ui.interact(
-            shell_zone(screen, 0.895, 0.045, 0.035, 0.065),
+            shell_zone(image_bounds, 0.889, 0.047, 0.032, 0.064),
             egui::Id::new("ashen-shell-maximize"),
             Sense::click(),
         );
@@ -643,23 +644,13 @@ impl eframe::App for LauncherApp {
         }
 
         let close = ui.interact(
-            shell_zone(screen, 0.932, 0.045, 0.04, 0.065),
+            shell_zone(image_bounds, 0.923, 0.047, 0.038, 0.064),
             egui::Id::new("ashen-shell-close"),
             Sense::click(),
         );
         if close.clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-
-        paint_asset_progress(
-            ui,
-            screen,
-            self.shell.id(),
-            self.busy,
-            self.patch_progress.as_ref(),
-            self.installation.installed,
-            self.update_report.as_ref(),
-        );
 
         if self.settings_open {
             let mut open = self.settings_open;
