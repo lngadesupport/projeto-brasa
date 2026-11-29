@@ -160,7 +160,7 @@ impl PatchEngine {
         let total_compressed_bytes: u64 = changed.iter()
             .map(|file| {
                 file.chunks.iter().collect::<HashSet<_>>().into_iter()
-                    .filter_map(|hash| chunk_map.get(*hash))
+                    .filter_map(|hash| chunk_map.get(hash))
                     .map(|chunk| chunk.compressed_size)
                     .sum::<u64>()
             })
