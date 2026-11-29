@@ -625,8 +625,10 @@ fn paint_architectural_border(ui: &egui::Ui) {
     let thickness = 23.0;
     let inset = 2.0;
 
-    // Fundo escuro sob as pedras e filete interno chanfrado.
-    painter.rect_filled(rect, 0.0, mortar);
+    // Não preencher o retângulo inteiro aqui: esta função é chamada DEPOIS
+    // das views. Um fill opaco neste ponto cobre todos os widgets e deixa
+    // somente uma tela preta. A view já desenhou seu próprio fundo; aqui
+    // pintamos exclusivamente a moldura periférica.
     let inner = rect.shrink(thickness);
     painter.rect_stroke(
         inner.shrink(2.0),
