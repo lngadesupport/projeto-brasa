@@ -1,0 +1,408 @@
+use crate::storage::Store;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use fastcdc::v2020::FastCDC;
+use futures_util::{StreamExt, TryStreamExt};
+use memmap2::Mmap;
+use rayon::prelude::*;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsString,
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::{Semaphore, mpsc::UnboundedSender};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Chunking {
+    pub algorithm: String,
+    pub min_size: usize,
+    pub average_size: usize,
+    pub max_size: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Manifest {
+    pub schema: u32,
+    pub version: String,
+    pub chunking: Chunking,
+    pub files: Vec<ManifestFile>,
+    pub chunks: Vec<ManifestChunk>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ManifestFile {
+    pub path: String,
+    pub size: u64,
+    pub chunks: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ManifestChunk {
+    pub hash: String,
+    pub size: u64,
+    pub compressed_size: u64,
+    pub url: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct UpdateReport {
+    pub version: String,
+    pub changed_files: usize,
+    pub download_bytes: u64,
+    pub unchanged_files: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct PatchProgress {
+    pub current_chunk: usize,
+    pub total_chunks: usize,
+    pub received_bytes: u64,
+    pub total_compressed_bytes: u64,
+    pub current_file: String,
+}
+
+#[derive(Clone)]
+pub struct PatchEngine {
+    client: Client,
+    store: Arc<Store>,
+}
+
+impl PatchEngine {
+    pub fn new(store: Arc<Store>) -> Result<Self> {
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120))
+            .pool_max_idle_per_host(8)
+            .user_agent(concat!("ASHEN-FALL-Launcher/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        Ok(Self { client, store })
+    }
+
+    pub async fn fetch_manifest(&self, address: &str) -> Result<Manifest> {
+        let url = url::Url::parse(address).context("URL do manifesto inválida")?;
+        ensure!(url.scheme() == "https", "O manifesto precisa usar HTTPS");
+        ensure!(url.username().is_empty() && url.password().is_none(), "Credenciais embutidas na URL não são aceitas");
+
+        let response = self.client.get(url).send().await.context("Servidor de patches indisponível")?;
+        ensure!(response.status().is_success(), "Servidor respondeu HTTP {}", response.status());
+        let manifest: Manifest = response.json().await.context("JSON do manifesto inválido")?;
+        validate_manifest(&manifest)?;
+        Ok(manifest)
+    }
+
+    pub async fn check(&self, address: &str, install_root: &Path) -> Result<UpdateReport> {
+        let manifest = self.fetch_manifest(address).await?;
+        let root = install_root.canonicalize().context("A pasta do jogo não existe")?;
+        ensure!(root.is_dir(), "A pasta do jogo não é um diretório");
+
+        let results: Vec<Result<bool>> = manifest.files.par_iter()
+            .map(|entry| local_file_matches(&root, entry, &manifest.chunking))
+            .collect();
+        let mut missing_hashes = HashSet::new();
+        let mut changed_files = 0usize;
+        let mut unchanged_files = 0usize;
+
+        for (file, result) in manifest.files.iter().zip(results) {
+            if result? {
+                unchanged_files += 1;
+            } else {
+                changed_files += 1;
+                missing_hashes.extend(file.chunks.iter().cloned());
+            }
+        }
+
+        let chunk_map: HashMap<&str, &ManifestChunk> = manifest.chunks.iter()
+            .map(|chunk| (chunk.hash.as_str(), chunk))
+            .collect();
+        let download_bytes = missing_hashes.iter()
+            .filter_map(|hash| chunk_map.get(hash.as_str()))
+            .map(|chunk| chunk.compressed_size)
+            .sum();
+
+        Ok(UpdateReport {
+            version: manifest.version,
+            changed_files,
+            download_bytes,
+            unchanged_files,
+        })
+    }
+
+    pub async fn install(
+        &self,
+        address: &str,
+        install_root: &Path,
+        progress_tx: UnboundedSender<PatchProgress>,
+    ) -> Result<()> {
+        let manifest = self.fetch_manifest(address).await?;
+        let root = install_root.canonicalize().context("A pasta do jogo não existe")?;
+        ensure!(root.is_dir(), "A pasta do jogo não é um diretório");
+
+        let chunk_map: Arc<HashMap<String, ManifestChunk>> = Arc::new(
+            manifest.chunks.iter().cloned().map(|chunk| (chunk.hash.clone(), chunk)).collect()
+        );
+        let semaphore = Arc::new(Semaphore::new(8));
+        let changed: Vec<&ManifestFile> = manifest.files.iter()
+            .filter_map(|entry| match local_file_matches(&root, entry, &manifest.chunking) {
+                Ok(true) => None,
+                Ok(false) => Some(Ok(entry)),
+                Err(error) => Some(Err(error)),
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let all_unique: HashSet<String> = changed.iter()
+            .flat_map(|file| file.chunks.iter().cloned()).collect();
+        let total_chunks = all_unique.len();
+        let total_compressed_bytes: u64 = all_unique.iter()
+            .filter_map(|hash| chunk_map.get(hash))
+            .map(|chunk| chunk.compressed_size)
+            .sum();
+        let mut received_chunks = 0usize;
+        let mut received_bytes = 0u64;
+
+        for entry in changed {
+            let safe_target = safe_target(&root, &entry.path)?;
+            let client = self.client.clone();
+            let cache_store = self.store.clone();
+            let chunks = chunk_map.clone();
+            let permits = semaphore.clone();
+            let progress = progress_tx.clone();
+            let current_file = entry.path.clone();
+
+            let raw_chunks: Vec<Vec<u8>> = futures_util::stream::iter(entry.chunks.iter().cloned())
+                .map(|hash| {
+                    let client = client.clone();
+                    let store = cache_store.clone();
+                    let chunks = chunks.clone();
+                    let permits = permits.clone();
+                    let progress = progress.clone();
+                    let current_file = current_file.clone();
+                    async move {
+                        let _permit = permits.acquire_owned().await?;
+                        let meta = chunks.get(&hash)
+                            .ok_or_else(|| anyhow!("Chunk {hash} não está no manifesto"))?
+                            .clone();
+                        let cache_path = store.cached_chunk_path(&hash);
+                        let raw = obtain_chunk(&client, &store, &cache_path, &meta).await?;
+                        let _ = progress.send(PatchProgress {
+                            current_chunk: 0,
+                            total_chunks,
+                            received_bytes: meta.compressed_size,
+                            total_compressed_bytes,
+                            current_file,
+                        });
+                        Ok::<Vec<u8>, anyhow::Error>(raw)
+                    }
+                })
+                .buffered(8)
+                .try_collect()
+                .await?;
+
+            let capacity = raw_chunks.iter().map(Vec::len).sum();
+            let mut assembled = Vec::with_capacity(capacity);
+            for raw in raw_chunks {
+                assembled.extend_from_slice(&raw);
+                received_chunks += 1;
+                received_bytes = received_bytes.saturating_add(raw.len() as u64);
+            }
+            ensure!(
+                assembled.len() as u64 == entry.size,
+                "Tamanho reconstruído divergente para {}",
+                entry.path
+            );
+
+            atomic_install(&safe_target, &assembled)?;
+            let _ = progress_tx.send(PatchProgress {
+                current_chunk: received_chunks.min(total_chunks),
+                total_chunks,
+                received_bytes: received_bytes.min(total_compressed_bytes),
+                total_compressed_bytes,
+                current_file: entry.path.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+async fn obtain_chunk(
+    client: &Client,
+    store: &Store,
+    cache_path: &Path,
+    meta: &ManifestChunk,
+) -> Result<Vec<u8>> {
+    if cache_path.is_file() {
+        if let Ok(compressed) = tokio::fs::read(cache_path).await {
+            if let Ok(raw) = zstd::stream::decode_all(&compressed[..]) {
+                if raw.len() as u64 == meta.size && blake3::hash(&raw).to_hex().as_str() == meta.hash {
+                    store.mark_chunk_verified(&meta.hash, meta.size)?;
+                    return Ok(raw);
+                }
+            }
+        }
+        let _ = tokio::fs::remove_file(cache_path).await;
+    }
+
+    let url = url::Url::parse(&meta.url).context("URL de chunk inválida")?;
+    ensure!(url.scheme() == "https", "URLs de chunks precisam usar HTTPS");
+    ensure!(url.username().is_empty() && url.password().is_none(), "Credenciais embutidas na URL do chunk não são aceitas");
+
+    let response = client.get(url).send().await.context("Falha ao conectar ao CDN")?;
+    ensure!(response.status().is_success(), "Download do chunk falhou: HTTP {}", response.status());
+    let compressed = response.bytes().await.context("Falha ao receber chunk")?;
+    ensure!(
+        compressed.len() as u64 == meta.compressed_size,
+        "Tamanho comprimido divergente para {}",
+        meta.hash
+    );
+
+    let raw = zstd::stream::decode_all(&compressed[..]).context("Chunk Zstandard inválido")?;
+    ensure!(raw.len() as u64 == meta.size, "Tamanho descomprimido divergente");
+    ensure!(blake3::hash(&raw).to_hex().as_str() == meta.hash, "Hash BLAKE3 inválido para {}", meta.hash);
+
+    let mut temp_name = OsString::from(meta.hash.as_str());
+    temp_name.push(format!(".{}.tmp", std::process::id()));
+    let temp = cache_path.with_file_name(temp_name);
+    tokio::fs::write(&temp, &compressed).await?;
+    tokio::fs::rename(&temp, cache_path).await
+        .or_else(|_| async { tokio::fs::copy(&temp, cache_path).await?; tokio::fs::remove_file(&temp).await }.await)?;
+
+    store.mark_chunk_verified(&meta.hash, meta.size)?;
+    Ok(raw)
+}
+
+fn validate_manifest(manifest: &Manifest) -> Result<()> {
+    ensure!(manifest.schema == 1, "Versão do manifesto não suportada");
+    ensure!(!manifest.version.trim().is_empty(), "Versão do jogo ausente");
+    ensure!(manifest.chunking.algorithm == "fastcdc-v2020", "Algoritmo de chunking incompatível");
+    ensure!(
+        manifest.chunking.min_size >= 64 * 1024
+            && manifest.chunking.min_size <= manifest.chunking.average_size
+            && manifest.chunking.average_size <= manifest.chunking.max_size
+            && manifest.chunking.max_size <= 8 * 1024 * 1024,
+        "Parâmetros de chunking fora dos limites"
+    );
+    let mut hashes = HashSet::new();
+    for chunk in &manifest.chunks {
+        ensure!(chunk.hash.len() == 64 && chunk.hash.bytes().all(|b| b.is_ascii_hexdigit()), "Hash BLAKE3 malformado");
+        ensure!(hashes.insert(chunk.hash.as_str()), "Chunk duplicado no manifesto");
+        ensure!(chunk.size > 0 && chunk.compressed_size > 0, "Chunk com tamanho inválido");
+        let url = url::Url::parse(&chunk.url).context("URL de chunk inválida")?;
+        ensure!(url.scheme() == "https", "Todas as URLs de chunks devem usar HTTPS");
+    }
+    for file in &manifest.files {
+        validate_relative_path(&file.path)?;
+        for hash in &file.chunks {
+            ensure!(hashes.contains(hash.as_str()), "Arquivo referencia chunk ausente: {hash}");
+        }
+    }
+    Ok(())
+}
+
+fn validate_relative_path(value: &str) -> Result<()> {
+    let path = Path::new(value);
+    ensure!(!value.trim().is_empty(), "Caminho de arquivo vazio");
+    ensure!(!path.is_absolute(), "Caminho absoluto não permitido no manifesto");
+    for component in path.components() {
+        ensure!(matches!(component, Component::Normal(_)), "Caminho inseguro no manifesto: {value}");
+    }
+    Ok(())
+}
+
+fn safe_target(root: &Path, relative: &str) -> Result<PathBuf> {
+    validate_relative_path(relative)?;
+    let target = root.join(relative);
+    let mut cursor = root.to_path_buf();
+    if let Some(parent) = Path::new(relative).parent() {
+        for component in parent.components() {
+            if let Component::Normal(part) = component {
+                cursor.push(part);
+                if cursor.exists() {
+                    let resolved = cursor.canonicalize()?;
+                    ensure!(resolved.starts_with(root), "Caminho tenta sair da pasta do jogo");
+                    cursor = resolved;
+                } else {
+                    fs::create_dir(&cursor).or_else(|error| {
+                        if error.kind() == std::io::ErrorKind::AlreadyExists { Ok(()) } else { Err(error) }
+                    })?;
+                }
+            }
+        }
+    }
+    Ok(target)
+}
+
+fn local_file_matches(root: &Path, file: &ManifestFile, chunking: &Chunking) -> Result<bool> {
+    let target = safe_target(root, &file.path)?;
+    if !target.is_file() {
+        return Ok(false);
+    }
+    let metadata = fs::metadata(&target)?;
+    if metadata.len() != file.size {
+        return Ok(false);
+    }
+    if file.size == 0 {
+        return Ok(file.chunks.is_empty());
+    }
+
+    let handle = File::open(&target)?;
+    let mapped = unsafe { Mmap::map(&handle)? };
+    let ranges: Vec<(usize, usize)> = FastCDC::new(
+        &mapped,
+        chunking.min_size,
+        chunking.average_size,
+        chunking.max_size,
+    )
+    .map(|chunk| (chunk.offset, chunk.length))
+    .collect();
+
+    let hashes: Vec<String> = ranges
+        .par_iter()
+        .map(|(offset, length)| blake3::hash(&mapped[*offset..(*offset + *length)]).to_hex().to_string())
+        .collect();
+
+    Ok(hashes == file.chunks)
+}
+
+fn atomic_install(target: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = target.parent().context("Arquivo sem diretório pai")?;
+    fs::create_dir_all(parent)?;
+    let mut temp_name = target.file_name().unwrap_or_default().to_os_string();
+    temp_name.push(format!(".ashen-{}.tmp", std::process::id()));
+    let temp = parent.join(temp_name);
+    let mut output = OpenOptions::new().write(true).create_new(true).open(&temp)
+        .or_else(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                let _ = fs::remove_file(&temp);
+                OpenOptions::new().write(true).create_new(true).open(&temp)
+            } else {
+                Err(error)
+            }
+        })?;
+    output.write_all(bytes)?;
+    output.sync_all()?;
+    drop(output);
+
+    if target.exists() {
+        let mut backup_name = target.file_name().unwrap_or_default().to_os_string();
+        backup_name.push(format!(".ashen-{}.bak", std::process::id()));
+        let backup = parent.join(backup_name);
+        fs::rename(target, &backup)?;
+        match fs::rename(&temp, target) {
+            Ok(()) => {
+                let _ = fs::remove_file(backup);
+            }
+            Err(error) => {
+                let _ = fs::rename(backup, target);
+                let _ = fs::remove_file(temp);
+                return Err(error.into());
+            }
+        }
+    } else {
+        fs::rename(&temp, target)?;
+    }
+    Ok(())
+}
