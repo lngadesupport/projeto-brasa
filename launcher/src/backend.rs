@@ -52,7 +52,16 @@ impl LauncherCore {
         }
 
         if let Some(path) = settings.game_dir.as_mut() {
-            ensure!(path.is_dir(), "A pasta do jogo não existe");
+            ensure!(
+                path.exists() || path.parent().is_some_and(Path::is_dir),
+                "A pasta pai do destino de instalação não existe"
+            );
+            if path.exists() {
+                ensure!(path.is_dir(), "O destino de instalação não é uma pasta");
+            } else {
+                std::fs::create_dir_all(&path)
+                    .context("Não foi possível criar a pasta de instalação")?;
+            }
             *path = path.canonicalize()?;
         }
 
@@ -63,7 +72,16 @@ impl LauncherCore {
     }
 
     pub fn set_game_directory(&self, path: PathBuf) -> Result<()> {
-        ensure!(path.is_dir(), "A pasta selecionada não existe");
+        ensure!(
+            path.exists() || path.parent().is_some_and(Path::is_dir),
+            "A pasta pai do destino não existe"
+        );
+        if path.exists() {
+            ensure!(path.is_dir(), "O destino selecionado não é uma pasta");
+        } else {
+            std::fs::create_dir_all(&path)
+                .context("Não foi possível criar o destino de instalação")?;
+        }
         let mut settings = self.settings()?;
         settings.game_dir = Some(path.canonicalize()?);
         self.save_settings(settings)
