@@ -566,6 +566,15 @@ impl eframe::App for LauncherApp {
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
             Color32::WHITE,
         );
+        paint_home_dashboard(
+            ui,
+            screen,
+            self.installation.installed,
+            self.busy,
+            &self.status,
+            self.patch_progress.as_ref(),
+            self.update_report.as_ref(),
+        );
 
         // A arte enviada já contém a janela inteira. As respostas invisíveis
         // ficam alinhadas sobre os controles gravados na própria imagem.
@@ -765,6 +774,185 @@ fn animated_ember_progress(
     );
 }
 
+
+/// Preenche o espaço escuro central da arte com informação real do launcher.
+fn paint_home_dashboard(
+    ui: &egui::Ui,
+    bounds: Rect,
+    installed: bool,
+    busy: bool,
+    status: &str,
+    progress: Option<&PatchProgress>,
+    report: Option<&UpdateReport>,
+) {
+    let painter = ui.painter();
+    let panel = shell_zone(bounds, 0.135, 0.205, 0.565, 0.545);
+    let inset = panel.shrink(8.0);
+
+    // Painel de obsidiana com filetes de bronze, sem substituir o artwork do usuário.
+    painter.rect_filled(panel.expand(5.0), 3.0, Color32::from_rgba_unmultiplied(5, 4, 4, 232));
+    painter.rect_stroke(
+        panel,
+        2.0,
+        Stroke::new(3.0, Color32::from_rgb(76, 59, 42)),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        panel.shrink(4.0),
+        1.0,
+        Stroke::new(1.0, Color32::from_rgb(153, 111, 66)),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_filled(inset, 1.0, Color32::from_rgba_unmultiplied(13, 11, 10, 242));
+
+    // Rebites e juntas de pedra nos quatro cantos do conteúdo.
+    for (x, y) in [
+        (panel.left() + 10.0, panel.top() + 10.0),
+        (panel.right() - 10.0, panel.top() + 10.0),
+        (panel.left() + 10.0, panel.bottom() - 10.0),
+        (panel.right() - 10.0, panel.bottom() - 10.0),
+    ] {
+        painter.circle_filled(Pos2::new(x, y), 3.2, Color32::from_rgb(174, 126, 73));
+        painter.circle_stroke(Pos2::new(x, y), 5.2, Stroke::new(1.0, Color32::from_rgb(52, 43, 34)));
+    }
+
+    let gold = Color32::from_rgb(207, 164, 105);
+    let pale = Color32::from_rgb(226, 213, 190);
+    let muted = Color32::from_rgb(143, 128, 108);
+    let x = inset.left() + 24.0;
+    let right = inset.right() - 24.0;
+    let width = right - x;
+
+    painter.text(
+        Pos2::new(x, inset.top() + 22.0),
+        egui::Align2::LEFT_CENTER,
+        "SALA DE LANÇAMENTO",
+        FontId::proportional((bounds.width() * 0.019).clamp(16.0, 25.0)),
+        gold,
+    );
+    painter.text(
+        Pos2::new(x, inset.top() + 47.0),
+        egui::Align2::LEFT_CENTER,
+        "ASHEN FALL  /  CLIENTE DE JOGO",
+        FontId::proportional((bounds.width() * 0.009).clamp(9.0, 12.0)),
+        muted,
+    );
+    let status_text = if busy {
+        "PROCESSANDO"
+    } else if installed {
+        "INSTALAÇÃO LOCAL DETECTADA"
+    } else {
+        "CONFIGURAÇÃO NECESSÁRIA"
+    };
+    let pill_width = (bounds.width() * 0.17).clamp(140.0, 205.0);
+    let pill = Rect::from_min_size(
+        Pos2::new(right - pill_width, inset.top() + 15.0),
+        Vec2::new(pill_width, 28.0),
+    );
+    painter.rect_filled(pill, 3.0, Color32::from_rgb(37, 29, 21));
+    painter.rect_stroke(pill, 3.0, Stroke::new(1.0, gold), egui::StrokeKind::Inside);
+    painter.text(pill.center(), egui::Align2::CENTER_CENTER, status_text,
+        FontId::proportional((bounds.width() * 0.0078).clamp(9.0, 11.0)), gold);
+
+    let line_y = inset.top() + 66.0;
+    painter.line_segment(
+        [Pos2::new(x, line_y), Pos2::new(right, line_y)],
+        Stroke::new(1.0, Color32::from_rgb(83, 64, 46)),
+    );
+
+    let gap = 10.0;
+    let card_width = (width - gap * 2.0) / 3.0;
+    let card_top = line_y + 14.0;
+    let card_height = (inset.height() * 0.33).clamp(68.0, 92.0);
+    let cards = [
+        (
+            "JOGO LOCAL",
+            if installed { "PRONTO" } else { "NÃO CONFIGURADO" },
+            if installed { "O executável local foi detectado." } else { "Defina a pasta nas configurações." },
+        ),
+        (
+            "ATUALIZAÇÃO",
+            if busy { "EM ANDAMENTO" } else if report.is_some_and(|r| r.changed_files > 0) { "DISPONÍVEL" } else if report.is_some() { "VERIFICADA" } else { "NÃO VERIFICADA" },
+            if busy { "Recebendo e aplicando arquivos." } else if report.is_some_and(|r| r.changed_files > 0) { "Há arquivos novos para instalar." } else if report.is_some() { "Nenhuma alteração pendente." } else { "Use VERIFICAR para consultar." },
+        ),
+        (
+            "MODO OFFLINE",
+            "DISPONÍVEL",
+            "O jogo local não depende do servidor.",
+        ),
+    ];
+
+    for (i, (heading, value, description)) in cards.iter().enumerate() {
+        let left = x + i as f32 * (card_width + gap);
+        let card = Rect::from_min_size(Pos2::new(left, card_top), Vec2::new(card_width, card_height));
+        painter.rect_filled(card, 2.0, Color32::from_rgb(24, 20, 17));
+        painter.rect_stroke(card, 2.0, Stroke::new(1.0, Color32::from_rgb(80, 63, 45)), egui::StrokeKind::Inside);
+        painter.text(
+            Pos2::new(card.left() + 10.0, card.top() + 13.0),
+            egui::Align2::LEFT_CENTER,
+            *heading,
+            FontId::proportional((bounds.width() * 0.0078).clamp(9.0, 11.0)),
+            muted,
+        );
+        painter.text(
+            Pos2::new(card.left() + 10.0, card.top() + 34.0),
+            egui::Align2::LEFT_CENTER,
+            *value,
+            FontId::proportional((bounds.width() * 0.011).clamp(11.0, 15.0)),
+            if i == 0 && !installed { pale } else { gold },
+        );
+        painter.text(
+            Rect::from_min_max(
+                Pos2::new(card.left() + 10.0, card.top() + 47.0),
+                Pos2::new(card.right() - 8.0, card.bottom() - 5.0),
+            ),
+            egui::Align2::LEFT_TOP,
+            *description,
+            FontId::proportional((bounds.width() * 0.0067).clamp(8.0, 10.0)),
+            muted,
+        );
+    }
+
+    let detail_top = card_top + card_height + 16.0;
+    painter.text(
+        Pos2::new(x, detail_top + 8.0),
+        egui::Align2::LEFT_CENTER,
+        "ESTADO DO CLIENTE",
+        FontId::proportional((bounds.width() * 0.0085).clamp(10.0, 12.0)),
+        gold,
+    );
+    let detail = if !status.trim().is_empty() { status } else if installed { "Instalação pronta para iniciar." } else { "Configure a pasta do jogo pela engrenagem." };
+    painter.text(
+        Rect::from_min_max(
+            Pos2::new(x, detail_top + 24.0),
+            Pos2::new(right, inset.bottom() - 10.0),
+        ),
+        egui::Align2::LEFT_TOP,
+        detail,
+        FontId::proportional((bounds.width() * 0.008).clamp(9.0, 12.0)),
+        pale,
+    );
+
+    if let Some(p) = progress {
+        if p.total_compressed_bytes > 0 {
+            let ratio = (p.received_bytes as f32 / p.total_compressed_bytes as f32).clamp(0.0, 1.0);
+            let bar = Rect::from_min_size(
+                Pos2::new(x, inset.bottom() - 28.0),
+                Vec2::new(width, 7.0),
+            );
+            painter.rect_filled(bar, 1.0, Color32::from_rgb(38, 31, 25));
+            let filled = Rect::from_min_max(bar.left_top(), Pos2::new(bar.left() + bar.width() * ratio, bar.bottom()));
+            painter.rect_filled(filled, 1.0, Color32::from_rgb(175, 105, 48));
+            painter.text(
+                Pos2::new(right, bar.top() - 6.0),
+                egui::Align2::RIGHT_BOTTOM,
+                format!("DOWNLOAD  {:.0}%", ratio * 100.0),
+                FontId::proportional((bounds.width() * 0.007).clamp(8.0, 10.0)),
+                gold,
+            );
+        }
+    }
+}
 
 /// Hotspot expresso em coordenadas proporcionais à arte final 2048×1143.
 fn shell_zone(bounds: Rect, x: f32, y: f32, width: f32, height: f32) -> Rect {
