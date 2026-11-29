@@ -560,12 +560,8 @@ impl eframe::App for LauncherApp {
 
         let screen = ui.max_rect();
         let painter = ui.painter();
-        painter.image(
-            self.shell.id(),
-            screen,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        painter.rect_filled(screen, 0.0, Color32::from_rgb(8, 7, 6));
+        paint_architectural_border(ui);
         paint_home_dashboard(
             ui,
             screen,
@@ -573,6 +569,13 @@ impl eframe::App for LauncherApp {
             self.busy,
             &self.status,
             self.patch_progress.as_ref(),
+            self.update_report.as_ref(),
+        );
+        paint_native_controls(
+            ui,
+            screen,
+            self.installation.installed,
+            self.busy,
             self.update_report.as_ref(),
         );
 
@@ -774,6 +777,74 @@ fn animated_ember_progress(
     );
 }
 
+
+fn paint_native_controls(
+    ui: &egui::Ui,
+    bounds: Rect,
+    installed: bool,
+    busy: bool,
+    report: Option<&UpdateReport>,
+) {
+    let painter = ui.painter();
+    let gold = Color32::from_rgb(202, 158, 97);
+    let pale = Color32::from_rgb(235, 219, 191);
+    let muted = Color32::from_rgb(148, 126, 97);
+
+    let gear = shell_zone(bounds, 0.025, 0.045, 0.085, 0.10);
+    painter.rect_filled(gear, 4.0, Color32::from_rgb(23, 19, 16));
+    painter.rect_stroke(gear, 4.0, Stroke::new(1.5, gold), egui::StrokeKind::Inside);
+    painter.text(gear.center(), egui::Align2::CENTER_CENTER, "⚙",
+        FontId::proportional((bounds.width() * 0.035).clamp(22.0, 38.0)), pale);
+
+    let update = shell_zone(bounds, 0.765, 0.715, 0.205, 0.09);
+    painter.rect_filled(update, 3.0, Color32::from_rgb(43, 32, 23));
+    painter.rect_stroke(update, 3.0, Stroke::new(1.5, gold), egui::StrokeKind::Inside);
+    painter.text(
+        update.center(),
+        egui::Align2::CENTER_CENTER,
+        if busy { "ATUALIZANDO…" } else if report.is_some_and(|r| r.changed_files > 0) { "INSTALAR ATUALIZAÇÃO" } else { "VERIFICAR ATUALIZAÇÕES" },
+        FontId::proportional((bounds.width() * 0.010).clamp(10.0, 14.0)),
+        pale,
+    );
+
+    let play = shell_zone(bounds, 0.755, 0.80, 0.225, 0.17);
+    painter.rect_filled(play.expand(3.0), 4.0, Color32::from_rgb(8, 6, 5));
+    painter.rect_filled(play, 3.0, Color32::from_rgb(101, 51, 26));
+    painter.rect_stroke(play, 3.0, Stroke::new(2.0, Color32::from_rgb(212, 159, 88)), egui::StrokeKind::Inside);
+    painter.line_segment(
+        [Pos2::new(play.left() + 9.0, play.top() + 5.0), Pos2::new(play.right() - 9.0, play.top() + 5.0)],
+        Stroke::new(1.0, Color32::from_rgb(232, 187, 125)),
+    );
+    painter.text(
+        play.center(),
+        egui::Align2::CENTER_CENTER,
+        if installed { "JOGAR" } else { "CONFIGURAR JOGO" },
+        FontId::proportional((bounds.width() * 0.022).clamp(19.0, 29.0)),
+        pale,
+    );
+
+    let title = shell_zone(bounds, 0.83, 0.045, 0.135, 0.065);
+    painter.text(
+        title.center(),
+        egui::Align2::CENTER_CENTER,
+        "ASHEN FALL",
+        FontId::proportional((bounds.width() * 0.014).clamp(13.0, 18.0)),
+        gold,
+    );
+
+    let controls = [
+        (0.86, "-"),
+        (0.895, "□"),
+        (0.932, "×"),
+    ];
+    for (x, glyph) in controls {
+        let r = shell_zone(bounds, x, 0.045, 0.033, 0.065);
+        painter.rect_filled(r, 2.0, Color32::from_rgb(22, 18, 15));
+        painter.rect_stroke(r, 2.0, Stroke::new(1.0, muted), egui::StrokeKind::Inside);
+        painter.text(r.center(), egui::Align2::CENTER_CENTER, glyph,
+            FontId::proportional((bounds.width() * 0.014).clamp(13.0, 17.0)), pale);
+    }
+}
 
 /// Preenche o espaço escuro central da arte com informação real do launcher.
 fn paint_home_dashboard(
@@ -977,82 +1048,58 @@ fn load_shell(ctx: &egui::Context) -> egui::TextureHandle {
 fn paint_asset_progress(
     ui: &egui::Ui,
     bounds: Rect,
-    texture: egui::TextureId,
+    _texture: egui::TextureId,
     busy: bool,
     progress: Option<&PatchProgress>,
     installed: bool,
     report: Option<&UpdateReport>,
 ) {
     let painter = ui.painter();
-    let bar = shell_zone(bounds, 0.078, 0.889, 0.665, 0.047).shrink2(Vec2::new(4.0, 3.0));
-    painter.rect_filled(bar, 0.0, Color32::from_rgb(12, 10, 9));
+    let bar = shell_zone(bounds, 0.105, 0.91, 0.62, 0.025);
+    painter.rect_filled(bar, 2.0, Color32::from_rgb(27, 22, 18));
+    painter.rect_stroke(
+        bar,
+        2.0,
+        Stroke::new(1.0, Color32::from_rgb(117, 83, 48)),
+        egui::StrokeKind::Inside,
+    );
 
-    let fraction = progress.map(|p| {
-        if p.total_compressed_bytes == 0 { 0.0 }
-        else { (p.received_bytes as f32 / p.total_compressed_bytes as f32).clamp(0.0, 1.0) }
+    let fraction = progress.and_then(|p| {
+        (p.total_compressed_bytes > 0)
+            .then_some((p.received_bytes as f32 / p.total_compressed_bytes as f32).clamp(0.0, 1.0))
     });
-    let time = ui.ctx().input(|i| i.time);
-    let moving_width = bar.width() * 0.19;
-    let fill_right = if let Some(value) = fraction {
-        bar.left() + bar.width() * value
-    } else if busy {
-        let offset = ((time * 0.26) % 1.0) as f32;
-        bar.left() + (bar.width() + moving_width) * offset
-    } else {
-        bar.left()
-    };
-    let fill = if fraction.is_some() {
-        Rect::from_min_max(bar.left_top(), Pos2::new(fill_right, bar.bottom()))
-    } else if busy {
-        Rect::from_min_max(
-            Pos2::new((fill_right - moving_width).max(bar.left()), bar.top()),
-            Pos2::new(fill_right.min(bar.right()), bar.bottom()),
-        )
-    } else {
-        Rect::NOTHING
-    };
-
-    if busy && !fill.is_negative() && fill.is_positive() {
-        let clip = painter.with_clip_rect(fill.intersect(bar));
-        let uv = Rect::from_min_max(
-            Pos2::new(0.079, 0.887),
-            Pos2::new(0.112, 0.930),
+    let amount = fraction.unwrap_or_else(|| {
+        if busy { ((ui.ctx().input(|i| i.time) * 0.18).sin() as f32 * 0.5 + 0.5) * 0.35 } else { 0.0 }
+    });
+    if amount > 0.0 {
+        let fill = Rect::from_min_max(
+            bar.left_top(),
+            Pos2::new(bar.left() + bar.width() * amount, bar.bottom()),
         );
-        let sprite_size = Vec2::new(bar.height() * 1.42, bar.height() * 0.94);
-        let mut x = bar.left() - sprite_size.x + (time * 50.0) as f32 % (sprite_size.x * 0.75);
-        while x < fill.right() {
-            let sprite = Rect::from_min_size(
-                Pos2::new(x, bar.top() + (bar.height() - sprite_size.y) * 0.5),
-                sprite_size,
-            );
-            clip.image(texture, sprite, uv, Color32::WHITE);
-            x += sprite_size.x * 0.82;
-        }
+        painter.rect_filled(fill, 2.0, Color32::from_rgb(177, 91, 37));
+        let gleam_x = fill.right() - 2.0;
+        painter.line_segment(
+            [Pos2::new(gleam_x, fill.top() + 1.0), Pos2::new(gleam_x, fill.bottom() - 1.0)],
+            Stroke::new(1.0, Color32::from_rgb(244, 174, 91)),
+        );
     }
 
     let caption = if busy {
-        if progress.is_some() {
-            let pct = fraction.unwrap_or(0.0) * 100.0;
-            format!("ATUALIZANDO · {pct:.0}%")
-        } else {
-            "VERIFICANDO ATUALIZAÇÃO…".to_owned()
-        }
+        fraction.map(|p| format!("ATUALIZANDO · {:.0}%", p * 100.0))
+            .unwrap_or_else(|| "VERIFICANDO / PREPARANDO ATUALIZAÇÃO".to_owned())
     } else if report.is_some_and(|r| r.changed_files > 0) {
-        "ATUALIZAÇÃO DISPONÍVEL · CLIQUE VERIFICAR".to_owned()
+        "ATUALIZAÇÃO DISPONÍVEL · USE VERIFICAR".to_owned()
     } else if installed {
-        "PRONTO PARA JOGAR".to_owned()
+        "CLIENTE LOCAL PRONTO".to_owned()
     } else {
-        "CONFIGURE A INSTALAÇÃO NA ENGRENAGEM".to_owned()
+        "CONFIGURE A PASTA DO JOGO NAS OPÇÕES".to_owned()
     };
-
-    let plaque = shell_zone(bounds, 0.348, 0.832, 0.285, 0.043).shrink2(Vec2::new(7.0, 4.0));
-    painter.rect_filled(plaque, 1.0, Color32::from_rgba_unmultiplied(14, 10, 8, 236));
     painter.text(
-        plaque.center(),
-        egui::Align2::CENTER_CENTER,
+        Pos2::new(bar.center().x, bar.top() - 7.0),
+        egui::Align2::CENTER_BOTTOM,
         caption,
-        FontId::proportional((bounds.width() * 0.009).clamp(9.0, 13.0)),
-        Color32::from_rgb(237, 192, 135),
+        FontId::proportional((bounds.width() * 0.008).clamp(9.0, 12.0)),
+        Color32::from_rgb(217, 181, 132),
     );
 }
 
