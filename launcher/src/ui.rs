@@ -456,18 +456,23 @@ impl LauncherApp {
                     }
                 }
 
-                if let Some(progress) = &self.patch_progress {
+                if self.busy || self.patch_progress.is_some() {
                     ui.add_space(12.0);
-                    let fraction = if progress.total_compressed_bytes == 0 {
-                        0.0
-                    } else {
-                        (progress.received_bytes as f32 / progress.total_compressed_bytes as f32).clamp(0.0, 1.0)
-                    };
-                    ui.add(egui::ProgressBar::new(fraction).desired_width(350.0)
-                        .fill(Color32::from_rgb(156, 117, 63))
-                        .text(format!("{} / {}", progress.current_chunk, progress.total_chunks)));
-                    ui.label(RichText::new(&progress.current_file).size(9.0)
-                        .color(Color32::from_rgb(125, 111, 90)));
+                    let fraction = self.patch_progress.as_ref().map(|progress| {
+                        if progress.total_compressed_bytes == 0 {
+                            0.0
+                        } else {
+                            (progress.received_bytes as f32 / progress.total_compressed_bytes as f32).clamp(0.0, 1.0)
+                        }
+                    });
+                    let caption = self.patch_progress.as_ref().map(|progress| {
+                        format!("ATUALIZANDO · BLOCO {} / {}", progress.current_chunk, progress.total_chunks)
+                    }).unwrap_or_else(|| "VERIFICANDO ATUALIZAÇÕES…".to_owned());
+                    animated_ember_progress(ui, fraction, 350.0, &caption, self.busy);
+                    if let Some(progress) = &self.patch_progress {
+                        ui.label(RichText::new(&progress.current_file).size(9.0)
+                            .color(Color32::from_rgb(125, 111, 90)));
+                    }
                 }
             });
         });
@@ -561,10 +566,75 @@ impl eframe::App for LauncherApp {
                 paint_architectural_border(ui);
             });
 
-        if self.ambient_effects && self.tab == Tab::Home {
+        if self.busy {
+            // Atualiza as listras de brasa em ~30 FPS durante verificações e downloads.
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else if self.ambient_effects && self.tab == Tab::Home {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
     }
+}
+
+
+/// Barra de progresso em estilo brasa: o preenchimento acompanha os bytes
+/// recebidos e as faíscas diagonais se deslocam enquanto a operação está ativa.
+/// Sem progresso conhecido, a faixa iluminada percorre a barra em modo indeterminado.
+fn animated_ember_progress(
+    ui: &mut egui::Ui,
+    fraction: Option<f32>,
+    width: f32,
+    caption: &str,
+    animate: bool,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
+    let painter = ui.painter();
+    let outer = Color32::from_rgb(25, 18, 14);
+    let track = Color32::from_rgb(12, 10, 9);
+    let ember = Color32::from_rgb(218, 105, 35);
+    let glow = Color32::from_rgb(255, 174, 65);
+    painter.rect_filled(rect, 2.0, outer);
+    let inner = rect.shrink2(Vec2::new(4.0, 4.0));
+    painter.rect_filled(inner, 1.0, track);
+
+    let time = ui.ctx().input(|input| input.time);
+    let phase = if animate { (time * 72.0) as f32 } else { 0.0 };
+    let fill_width = if let Some(value) = fraction {
+        inner.width() * value.clamp(0.0, 1.0)
+    } else if animate {
+        inner.width() * 0.30
+    } else {
+        0.0
+    };
+    let fill_rect = if fraction.is_some() {
+        Rect::from_min_max(inner.left_top(), Pos2::new(inner.left() + fill_width, inner.bottom()))
+    } else {
+        let start = inner.left() + (phase % (inner.width() + fill_width)) - fill_width;
+        Rect::from_min_max(
+            Pos2::new(start.max(inner.left()), inner.top()),
+            Pos2::new((start + fill_width).min(inner.right()), inner.bottom()),
+        )
+    };
+
+    let clipped = painter.with_clip_rect(inner);
+    clipped.rect_filled(fill_rect, 1.0, ember);
+    let stripe_step = 24.0;
+    let offset = phase % stripe_step;
+    let mut x = inner.left() - inner.height() + offset;
+    while x < inner.right() {
+        clipped.line_segment(
+            [Pos2::new(x, inner.bottom()), Pos2::new(x + inner.height(), inner.top())],
+            Stroke::new(7.0, glow),
+        );
+        x += stripe_step;
+    }
+    painter.rect_stroke(rect, 2.0, Stroke::new(1.5, Color32::from_rgb(117, 76, 43)), egui::StrokeKind::Inside);
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        caption,
+        FontId::proportional(10.0),
+        Color32::from_rgb(255, 220, 170),
+    );
 }
 
 fn title_control(ui: &mut egui::Ui, glyph: &str, fill: Color32) -> bool {
