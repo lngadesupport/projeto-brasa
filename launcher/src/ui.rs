@@ -236,11 +236,12 @@ impl LauncherApp {
         }
     }
 
-    fn title_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("title_bar")
-            .exact_height(44.0)
-            .frame(egui::Frame::new().fill(Color32::from_rgb(25, 21, 17)))
-            .show(ctx, |ui| {
+    fn title_bar(&mut self, root_ui: &mut egui::Ui) {
+        let ctx = root_ui.ctx().clone();
+        egui::Panel::top("title_bar")
+            .exact_size(44.0)
+            .frame(egui::Frame::new().fill(Color32::from_rgb(25, 21, 17)).inner_margin(0.0))
+            .show(root_ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     let (brand_rect, drag_response) =
                         ui.allocate_exact_size(Vec2::new(178.0, 42.0), Sense::drag());
@@ -314,11 +315,11 @@ impl LauncherApp {
             });
     }
 
-    fn status_bar(&self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("status_bar")
-            .exact_height(27.0)
-            .frame(egui::Frame::new().fill(Color32::from_rgb(19, 16, 13)))
-            .show(ctx, |ui| {
+    fn status_bar(&self, root_ui: &mut egui::Ui) {
+        egui::Panel::bottom("status_bar")
+            .exact_size(27.0)
+            .frame(egui::Frame::new().fill(Color32::from_rgb(19, 16, 13)).inner_margin(0.0))
+            .show(root_ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(RichText::new("◆").size(9.0).color(Color32::from_rgb(149, 115, 68)));
                     ui.label(RichText::new(&self.status).size(11.0).color(Color32::from_rgb(143, 129, 106)));
@@ -503,11 +504,12 @@ impl eframe::App for LauncherApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_messages(&ctx);
-        self.title_bar(&ctx);
+        self.title_bar(ui);
+        self.status_bar(ui);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::from_rgb(9, 8, 7)).inner_margin(0.0))
-            .show(&ctx, |ui| {
+            .show(ui, |ui| {
                 match self.tab {
                     Tab::Home => self.home_view(ui),
                     Tab::Notes => self.notes_view(ui),
@@ -517,7 +519,6 @@ impl eframe::App for LauncherApp {
                 paint_architectural_border(ui);
             });
 
-        self.status_bar(&ctx);
         if self.ambient_effects && self.tab == Tab::Home {
             ctx.request_repaint_after(Duration::from_millis(70));
         }
@@ -534,7 +535,7 @@ fn title_control(ui: &mut egui::Ui, glyph: &str, fill: Color32) -> bool {
 }
 
 fn configure_theme(ctx: &egui::Context) {
-    let mut style = (*ctx.style()).clone();
+    let mut style = (*ctx.global_style()).clone();
     style.spacing.item_spacing = Vec2::new(9.0, 8.0);
     style.spacing.button_padding = Vec2::new(12.0, 8.0);
     style.visuals = egui::Visuals::dark();
@@ -546,7 +547,7 @@ fn configure_theme(ctx: &egui::Context) {
     style.visuals.widgets.inactive.fg_stroke.color = Color32::from_rgb(187, 169, 137);
     style.visuals.widgets.hovered.fg_stroke.color = Color32::from_rgb(230, 210, 174);
     style.visuals.selection.bg_fill = Color32::from_rgb(113, 82, 45);
-    ctx.set_style(style);
+    ctx.set_global_style(style);
 }
 
 fn section_header(ui: &mut egui::Ui, kicker: &str, title: &str) {
