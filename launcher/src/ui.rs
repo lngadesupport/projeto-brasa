@@ -615,7 +615,7 @@ fn animated_ember_progress(
         )
     };
 
-    let clipped = painter.with_clip_rect(inner);
+    let clipped = painter.with_clip_rect(fill_rect.intersect(inner));
     clipped.rect_filled(fill_rect, 1.0, ember);
     let stripe_step = 24.0;
     let offset = phase % stripe_step;
