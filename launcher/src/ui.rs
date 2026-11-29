@@ -1,0 +1,632 @@
+use crate::{
+    backend::{Installation, LauncherCore},
+    patch::{PatchProgress, UpdateReport},
+    storage::LauncherSettings,
+};
+use eframe::egui::{self, Align, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::{
+    runtime::Runtime,
+    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Home,
+    Notes,
+    Files,
+    Settings,
+}
+
+enum UiMessage {
+    Connection(Result<(), String>),
+    UpdateCheck(Result<UpdateReport, String>),
+    Progress(PatchProgress),
+    InstallComplete(Result<(), String>),
+}
+
+pub struct LauncherApp {
+    core: Arc<LauncherCore>,
+    runtime: Runtime,
+    tx: UnboundedSender<UiMessage>,
+    rx: UnboundedReceiver<UiMessage>,
+    tab: Tab,
+    installation: Installation,
+    game_dir_input: String,
+    manifest_url_input: String,
+    ambient_effects: bool,
+    online: Option<bool>,
+    busy: bool,
+    status: String,
+    update_report: Option<UpdateReport>,
+    patch_progress: Option<PatchProgress>,
+    logo: Option<egui::TextureHandle>,
+    maximized: bool,
+}
+
+impl LauncherApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, core: Arc<LauncherCore>) -> Self {
+        configure_theme(&cc.egui_ctx);
+        let settings = core.settings().unwrap_or_default();
+        let installation = core.installation().unwrap_or(Installation {
+            installed: false,
+            root: settings.game_dir.clone(),
+            executable: None,
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let runtime = Runtime::new().expect("Não foi possível inicializar o runtime Tokio");
+        let logo = load_official_logo(&cc.egui_ctx);
+
+        let mut app = Self {
+            core,
+            runtime,
+            tx,
+            rx,
+            tab: Tab::Home,
+            installation,
+            game_dir_input: settings.game_dir
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            manifest_url_input: settings.manifest_url,
+            ambient_effects: settings.ambient_effects,
+            online: None,
+            busy: false,
+            status: "Launcher iniciado".to_owned(),
+            update_report: None,
+            patch_progress: None,
+            logo,
+            maximized: false,
+        };
+        app.refresh_connection();
+        app
+    }
+
+    fn refresh_installation(&mut self) {
+        match self.core.installation() {
+            Ok(installation) => {
+                self.game_dir_input = installation.root.as_ref()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.installation = installation;
+            }
+            Err(error) => self.status = error.to_string(),
+        }
+    }
+
+    fn refresh_connection(&mut self) {
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.runtime.spawn(async move {
+            let result = core.check_connection().await.map_err(|error| error.to_string());
+            let _ = tx.send(UiMessage::Connection(result));
+        });
+    }
+
+    fn check_updates(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.update_report = None;
+        self.status = "Consultando manifesto remoto…".to_owned();
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        self.runtime.spawn(async move {
+            let result = core.check_updates().await.map_err(|error| error.to_string());
+            let _ = tx.send(UiMessage::UpdateCheck(result));
+        });
+    }
+
+    fn install_updates(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.patch_progress = None;
+        self.status = "Preparando atualização diferencial…".to_owned();
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        let progress_tx = tx.clone();
+        self.runtime.spawn(async move {
+            let result = core.install_updates(progress_tx).await.map_err(|error| error.to_string());
+            let _ = tx.send(UiMessage::InstallComplete(result));
+        });
+    }
+
+    fn choose_game_folder(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Selecione a pasta de instalação do ASHEN FALL")
+            .pick_folder()
+        {
+            self.game_dir_input = path.to_string_lossy().into_owned();
+            match self.core.set_game_directory(path) {
+                Ok(()) => {
+                    self.refresh_installation();
+                    self.status = "Diretório do jogo atualizado".to_owned();
+                }
+                Err(error) => self.status = error.to_string(),
+            }
+        }
+    }
+
+    fn save_settings(&mut self) {
+        let game_dir = if self.game_dir_input.trim().is_empty() {
+            None
+        } else {
+            let path = PathBuf::from(self.game_dir_input.trim());
+            if !path.is_dir() {
+                self.status = "A pasta informada não existe".to_owned();
+                return;
+            }
+            Some(path)
+        };
+        let settings = LauncherSettings {
+            game_dir,
+            manifest_url: self.manifest_url_input.trim().to_owned(),
+            ambient_effects: self.ambient_effects,
+        };
+        match self.core.save_settings(settings) {
+            Ok(()) => {
+                self.refresh_installation();
+                self.refresh_connection();
+                self.status = "Configurações salvas".to_owned();
+            }
+            Err(error) => self.status = error.to_string(),
+        }
+    }
+
+    fn play_game(&mut self) {
+        match self.core.launch_game() {
+            Ok(()) => self.status = "Jogo iniciado".to_owned(),
+            Err(error) => self.status = error.to_string(),
+        }
+    }
+
+    fn poll_messages(&mut self, ctx: &egui::Context) {
+        while let Ok(message) = self.rx.try_recv() {
+            match message {
+                UiMessage::Connection(result) => {
+                    self.online = Some(result.is_ok());
+                    if let Err(error) = result {
+                        self.status = format!("Modo offline: {error}");
+                    }
+                }
+                UiMessage::UpdateCheck(result) => {
+                    self.busy = false;
+                    match result {
+                        Ok(report) => {
+                            if report.changed_files == 0 {
+                                self.status = format!("ASHEN FALL está atualizado · versão {}", report.version);
+                            } else {
+                                self.status = format!(
+                                    "{} arquivos precisam de atualização · {} para baixar",
+                                    report.changed_files,
+                                    format_bytes(report.download_bytes)
+                                );
+                            }
+                            self.update_report = Some(report);
+                        }
+                        Err(error) => {
+                            self.status = format!("Atualização indisponível: {error}. O jogo local continua disponível.");
+                        }
+                    }
+                }
+                UiMessage::Progress(progress) => {
+                    self.patch_progress = Some(progress);
+                    ctx.request_repaint();
+                }
+                UiMessage::InstallComplete(result) => {
+                    self.busy = false;
+                    match result {
+                        Ok(()) => self.status = "Atualização concluída e arquivos instalados".to_owned(),
+                        Err(error) => self.status = format!("Falha na atualização: {error}"),
+                    }
+                    self.refresh_installation();
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+    fn title_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("title_bar")
+            .exact_height(44.0)
+            .frame(egui::Frame::new().fill(Color32::from_rgb(25, 21, 17)))
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let (brand_rect, drag_response) =
+                        ui.allocate_exact_size(Vec2::new(178.0, 42.0), Sense::drag());
+                    ui.painter().text(
+                        brand_rect.left_center() + Vec2::new(2.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        "ASHEN FALL",
+                        FontId::new(13.0, egui::FontFamily::Proportional),
+                        Color32::from_rgb(189, 151, 91),
+                    );
+                    if drag_response.drag_started_by(egui::PointerButton::Primary) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+
+                    for (tab, title) in [
+                        (Tab::Home, "INÍCIO"),
+                        (Tab::Notes, "NOTAS DE PATCH"),
+                        (Tab::Files, "MODS / ARQUIVOS"),
+                        (Tab::Settings, "CONFIGURAÇÕES"),
+                    ] {
+                        let active = self.tab == tab;
+                        let color = if active {
+                            Color32::from_rgb(222, 198, 153)
+                        } else {
+                            Color32::from_rgb(137, 124, 103)
+                        };
+                        let button = egui::Button::new(
+                            RichText::new(title).size(10.0).color(color),
+                        )
+                        .fill(if active {
+                            Color32::from_rgb(48, 38, 27)
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(Stroke::new(
+                            if active { 1.0 } else { 0.0 },
+                            Color32::from_rgb(132, 100, 57),
+                        ));
+                        if ui.add(button).clicked() {
+                            self.tab = tab;
+                        }
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if title_control(ui, "×", Color32::from_rgb(119, 52, 42)) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if title_control(ui, if self.maximized { "❐" } else { "□" }, Color32::from_rgb(48, 42, 34)) {
+                            self.maximized = !self.maximized;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.maximized));
+                        }
+                        if title_control(ui, "—", Color32::from_rgb(48, 42, 34)) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                        ui.add_space(10.0);
+                        let (label, dot) = match self.online {
+                            Some(true) => ("ONLINE", Color32::from_rgb(131, 153, 105)),
+                            Some(false) => ("MODO OFFLINE", Color32::from_rgb(160, 101, 69)),
+                            None => ("VERIFICANDO", Color32::from_rgb(147, 126, 91)),
+                        };
+                        ui.colored_label(dot, "●");
+                        ui.label(RichText::new(label).size(9.0).color(Color32::from_rgb(180, 165, 137)));
+                        ui.add_space(10.0);
+                    });
+                });
+                let y = ui.max_rect().bottom();
+                ui.painter().line_segment(
+                    [Pos2::new(ui.min_rect().left(), y), Pos2::new(ui.max_rect().right(), y)],
+                    Stroke::new(1.0, Color32::from_rgb(117, 87, 52)),
+                );
+            });
+    }
+
+    fn status_bar(&self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("status_bar")
+            .exact_height(27.0)
+            .frame(egui::Frame::new().fill(Color32::from_rgb(19, 16, 13)))
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(RichText::new("◆").size(9.0).color(Color32::from_rgb(149, 115, 68)));
+                    ui.label(RichText::new(&self.status).size(11.0).color(Color32::from_rgb(143, 129, 106)));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(concat!("LAUNCHER ", env!("CARGO_PKG_VERSION")))
+                            .size(9.0).color(Color32::from_rgb(111, 99, 81)));
+                    });
+                });
+            });
+    }
+
+    fn home_view(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.max_rect();
+        paint_hero(ui, rect, self.ambient_effects);
+        ui.horizontal_top(|ui| {
+            ui.add_space(68.0);
+            ui.vertical(|ui| {
+                ui.add_space(54.0);
+                ui.label(RichText::new("DARK FANTASY  ·  ACTION RPG")
+                    .size(10.0).strong().color(Color32::from_rgb(169, 138, 91)));
+                ui.add_space(25.0);
+
+                if let Some(logo) = &self.logo {
+                    let native_size = logo.size_vec2();
+                    let scale = (390.0 / native_size.x).min(138.0 / native_size.y).min(1.0);
+                    ui.add(egui::Image::new((logo.id(), native_size * scale)));
+                } else {
+                    ui.label(RichText::new("ARTE OFICIAL NÃO ENCONTRADA")
+                        .size(9.0).color(Color32::from_rgb(118, 99, 72)));
+                    ui.add_space(72.0);
+                }
+
+                ui.add_space(12.0);
+                ui.label(RichText::new("O mundo aguarda além das cinzas.")
+                    .size(19.0).italics().color(Color32::from_rgb(181, 164, 137)));
+                ui.add_space(25.0);
+                ui.horizontal(|ui| {
+                    let state = if self.installation.installed {
+                        Color32::from_rgb(133, 153, 105)
+                    } else {
+                        Color32::from_rgb(153, 91, 62)
+                    };
+                    ui.colored_label(state, "●");
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(if self.installation.installed {
+                            "JOGO INSTALADO"
+                        } else {
+                            "NENHUMA INSTALAÇÃO DETECTADA"
+                        }).size(10.0).strong().color(Color32::from_rgb(199, 181, 149)));
+                        ui.label(RichText::new(self.installation.executable.as_ref()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Selecione a pasta de instalação nas configurações.".to_owned()))
+                            .size(10.0).color(Color32::from_rgb(115, 104, 87)));
+                    });
+                });
+                ui.add_space(20.0);
+                ui.horizontal(|ui| {
+                    let play = egui::Button::new(
+                        RichText::new("▶   JOGAR").size(12.0).strong().color(Color32::from_rgb(231, 212, 175)),
+                    )
+                    .min_size(Vec2::new(162.0, 44.0))
+                    .fill(Color32::from_rgb(68, 49, 29))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(161, 125, 73)));
+                    if ui.add_enabled(self.installation.installed && !self.busy, play).clicked() {
+                        self.play_game();
+                    }
+
+                    let update = egui::Button::new(
+                        RichText::new("VERIFICAR ATUALIZAÇÕES").size(9.0).color(Color32::from_rgb(188, 171, 143)),
+                    )
+                    .min_size(Vec2::new(180.0, 44.0))
+                    .fill(Color32::from_rgb(33, 29, 24))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(83, 68, 47)));
+                    if ui.add_enabled(!self.busy, update).clicked() {
+                        self.check_updates();
+                    }
+                });
+
+                if let Some(report) = &self.update_report {
+                    if report.changed_files > 0 {
+                        ui.add_space(10.0);
+                        let update_button = egui::Button::new(
+                            RichText::new(format!("BAIXAR E APLICAR · {}", format_bytes(report.download_bytes)))
+                                .size(10.0).strong().color(Color32::from_rgb(230, 207, 169)),
+                        )
+                        .min_size(Vec2::new(300.0, 36.0))
+                        .fill(Color32::from_rgb(48, 37, 25))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(153, 115, 62)));
+                        if ui.add_enabled(!self.busy, update_button).clicked() {
+                            self.install_updates();
+                        }
+                    }
+                }
+
+                if let Some(progress) = &self.patch_progress {
+                    ui.add_space(12.0);
+                    let fraction = if progress.total_compressed_bytes == 0 {
+                        0.0
+                    } else {
+                        (progress.received_bytes as f32 / progress.total_compressed_bytes as f32).clamp(0.0, 1.0)
+                    };
+                    ui.add(egui::ProgressBar::new(fraction).desired_width(350.0)
+                        .fill(Color32::from_rgb(156, 117, 63))
+                        .text(format!("{} / {}", progress.current_chunk, progress.total_chunks)));
+                    ui.label(RichText::new(&progress.current_file).size(9.0)
+                        .color(Color32::from_rgb(125, 111, 90)));
+                }
+            });
+        });
+    }
+
+    fn notes_view(&self, ui: &mut egui::Ui) {
+        section_header(ui, "REGISTROS DO REINO", "NOTAS DE PATCH");
+        ui.add_space(18.0);
+        framed_panel(ui, |ui| {
+            ui.label(RichText::new("HISTÓRICO DE VERSÕES").size(9.0).color(Color32::from_rgb(151, 120, 77)));
+            ui.add_space(7.0);
+            ui.label(RichText::new("Notas de atualização").size(17.0).strong().color(Color32::from_rgb(207, 188, 151)));
+            ui.label(RichText::new("As notas de versão serão publicadas com cada manifesto do jogo.").size(13.0)
+                .color(Color32::from_rgb(143, 128, 103)));
+        });
+    }
+
+    fn files_view(&mut self, ui: &mut egui::Ui) {
+        section_header(ui, "CONTEÚDO LOCAL", "MODS / ARQUIVOS");
+        ui.add_space(18.0);
+        framed_panel(ui, |ui| {
+            ui.label(RichText::new("PASTA DO JOGO").size(9.0).color(Color32::from_rgb(151, 120, 77)));
+            ui.add_space(5.0);
+            ui.label(RichText::new(if self.game_dir_input.is_empty() { "Nenhuma pasta configurada" } else { &self.game_dir_input })
+                .size(12.0).color(Color32::from_rgb(185, 169, 140)));
+            ui.add_space(12.0);
+            if ui.button("SELECIONAR PASTA…").clicked() {
+                self.choose_game_folder();
+            }
+            ui.add_space(16.0);
+            ui.label(RichText::new("INTEGRIDADE DA INSTALAÇÃO").size(9.0).color(Color32::from_rgb(151, 120, 77)));
+            ui.label(RichText::new(if self.installation.installed {
+                "Executável do jogo localizado."
+            } else {
+                "Nenhum executável conhecido foi localizado nesta instalação."
+            }).size(12.0).color(Color32::from_rgb(185, 169, 140)));
+            if ui.button("ATUALIZAR ESTADO LOCAL").clicked() {
+                self.refresh_installation();
+            }
+        });
+    }
+
+    fn settings_view(&mut self, ui: &mut egui::Ui) {
+        section_header(ui, "AJUSTES DO LAUNCHER", "CONFIGURAÇÕES");
+        ui.add_space(18.0);
+        framed_panel(ui, |ui| {
+            ui.set_max_width(690.0);
+            ui.label(RichText::new("DIRETÓRIO DE INSTALAÇÃO").size(9.0).color(Color32::from_rgb(164, 139, 100)));
+            ui.horizontal(|ui| {
+                ui.add_sized([520.0, 32.0], egui::TextEdit::singleline(&mut self.game_dir_input)
+                    .font(FontId::proportional(12.0)));
+                if ui.button("PROCURAR").clicked() {
+                    self.choose_game_folder();
+                }
+            });
+            ui.add_space(15.0);
+            ui.label(RichText::new("URL HTTPS DO MANIFESTO").size(9.0).color(Color32::from_rgb(164, 139, 100)));
+            ui.add_sized([570.0, 32.0], egui::TextEdit::singleline(&mut self.manifest_url_input)
+                .hint_text("https://cdn.seudominio.com/ashen/manifest.json")
+                .font(FontId::proportional(12.0)));
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.ambient_effects, "PARTÍCULAS AMBIENTAIS");
+                ui.label(RichText::new("Efeito discreto de cinzas, desativável para economizar recursos.")
+                    .size(10.0).color(Color32::from_rgb(124, 112, 94)));
+            });
+            ui.add_space(16.0);
+            if ui.button("SALVAR CONFIGURAÇÕES").clicked() {
+                self.save_settings();
+            }
+        });
+    }
+}
+
+impl eframe::App for LauncherApp {
+    fn ui(&mut self, _ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = frame.egui_ctx().clone();
+        self.poll_messages(&ctx);
+        self.title_bar(&ctx);
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(Color32::from_rgb(9, 8, 7)).inner_margin(0.0))
+            .show(&ctx, |ui| {
+                match self.tab {
+                    Tab::Home => self.home_view(ui),
+                    Tab::Notes => self.notes_view(ui),
+                    Tab::Files => self.files_view(ui),
+                    Tab::Settings => self.settings_view(ui),
+                }
+                paint_architectural_border(ui);
+            });
+
+        self.status_bar(&ctx);
+        if self.ambient_effects && self.tab == Tab::Home {
+            ctx.request_repaint_after(Duration::from_millis(70));
+        }
+    }
+}
+
+fn title_control(ui: &mut egui::Ui, glyph: &str, fill: Color32) -> bool {
+    ui.add_sized(
+        Vec2::new(32.0, 30.0),
+        egui::Button::new(RichText::new(glyph).size(15.0).color(Color32::from_rgb(195, 180, 154)))
+            .fill(fill)
+            .stroke(Stroke::new(1.0, Color32::from_rgb(62, 51, 38))),
+    ).clicked()
+}
+
+fn configure_theme(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(9.0, 8.0);
+    style.spacing.button_padding = Vec2::new(12.0, 8.0);
+    style.visuals = egui::Visuals::dark();
+    style.visuals.override_text_color = Some(Color32::from_rgb(195, 181, 154));
+    style.visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(20, 17, 14);
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(35, 30, 24);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(58, 45, 30);
+    style.visuals.widgets.active.bg_fill = Color32::from_rgb(78, 57, 33);
+    style.visuals.widgets.inactive.fg_stroke.color = Color32::from_rgb(187, 169, 137);
+    style.visuals.widgets.hovered.fg_stroke.color = Color32::from_rgb(230, 210, 174);
+    style.visuals.selection.bg_fill = Color32::from_rgb(113, 82, 45);
+    ctx.set_style(style);
+}
+
+fn section_header(ui: &mut egui::Ui, kicker: &str, title: &str) {
+    ui.add_space(34.0);
+    ui.label(RichText::new(kicker).size(10.0).color(Color32::from_rgb(157, 126, 78)));
+    ui.add_space(8.0);
+    ui.heading(RichText::new(title).size(27.0).strong().color(Color32::from_rgb(207, 188, 151)));
+    ui.painter().line_segment(
+        [ui.min_rect().left_bottom(), ui.min_rect().left_bottom() + Vec2::new(200.0, 0.0)],
+        Stroke::new(1.0, Color32::from_rgb(113, 86, 53)),
+    );
+}
+
+fn framed_panel(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(Color32::from_rgb(20, 17, 14))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(81, 64, 43)))
+        .inner_margin(egui::Margin::same(20))
+        .show(ui, |ui| add_contents(ui));
+}
+
+fn paint_architectural_border(ui: &egui::Ui) {
+    let rect = ui.max_rect();
+    let painter = ui.painter();
+    let bronze = Color32::from_rgb(110, 83, 51);
+    let dark = Color32::from_rgb(34, 28, 22);
+    let inset = 7.0;
+    let corners = [
+        (rect.left_top() + Vec2::splat(inset), Vec2::new(24.0, 0.0), Vec2::new(0.0, 24.0)),
+        (rect.right_top() + Vec2::new(-inset, inset), Vec2::new(-24.0, 0.0), Vec2::new(0.0, 24.0)),
+        (rect.left_bottom() + Vec2::new(inset, -inset), Vec2::new(24.0, 0.0), Vec2::new(0.0, -24.0)),
+        (rect.right_bottom() - Vec2::splat(inset), Vec2::new(-24.0, 0.0), Vec2::new(0.0, -24.0)),
+    ];
+    for (origin, horizontal, vertical) in corners {
+        painter.line_segment([origin, origin + horizontal], Stroke::new(1.2, bronze));
+        painter.line_segment([origin, origin + vertical], Stroke::new(1.2, bronze));
+        painter.circle_filled(origin + horizontal * 0.45 + vertical * 0.45, 1.7, dark);
+    }
+}
+
+fn paint_hero(ui: &egui::Ui, rect: Rect, embers: bool) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, Color32::from_rgb(10, 9, 8));
+    let center = Pos2::new(rect.right() - rect.width() * 0.22, rect.center().y - 8.0);
+    for radius in [250.0, 210.0, 165.0, 118.0] {
+        painter.circle_stroke(center, radius, Stroke::new(1.0, Color32::from_rgba_unmultiplied(112, 82, 48, 22)));
+    }
+    let peak = Pos2::new(center.x, rect.top() + 38.0);
+    let left = Pos2::new(center.x - 185.0, rect.bottom() - 20.0);
+    let right = Pos2::new(center.x + 185.0, rect.bottom() - 20.0);
+    painter.line_segment([peak, left], Stroke::new(2.0, Color32::from_rgba_unmultiplied(125, 95, 59, 35)));
+    painter.line_segment([peak, right], Stroke::new(2.0, Color32::from_rgba_unmultiplied(125, 95, 59, 35)));
+    painter.line_segment([left, right], Stroke::new(1.0, Color32::from_rgba_unmultiplied(125, 95, 59, 22)));
+
+    let time = ui.ctx().input(|input| input.time);
+    if embers {
+        for index in 0..11 {
+            let phase = time * (0.16 + index as f64 * 0.013) + index as f64 * 0.71;
+            let x = center.x + (phase.sin() as f32) * (60.0 + (index % 4) as f32 * 34.0);
+            let y = rect.bottom() - ((time * (11.0 + index as f64) + index as f64 * 31.0) % rect.height() as f64) as f32;
+            painter.circle_filled(
+                Pos2::new(x, y),
+                1.0 + (index % 2) as f32 * 0.5,
+                Color32::from_rgba_unmultiplied(182, 126, 66, 80),
+            );
+        }
+    }
+}
+
+fn load_official_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let candidates = [
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/ashen-fall-logo.png"),
+        PathBuf::from("assets/ashen-fall-logo.png"),
+    ];
+    let bytes = candidates.iter().find_map(|path| std::fs::read(path).ok())?;
+    let decoded = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let size = [decoded.width() as usize, decoded.height() as usize];
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, decoded.as_raw());
+    Some(ctx.load_texture("official-ashen-fall-logo", color_image, egui::TextureOptions::LINEAR))
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
