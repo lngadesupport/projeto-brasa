@@ -42,11 +42,17 @@ jobs:
       - name: Check launcher
         run: cargo check --manifest-path launcher/Cargo.toml --all-targets
 
+      - name: Test launcher
+        run: cargo test --manifest-path launcher/Cargo.toml --all-targets
+
       - name: Build launcher
         run: cargo build --manifest-path launcher/Cargo.toml --release
 
       - name: Check patch-builder
         run: cargo check --manifest-path launcher/patch-builder/Cargo.toml --all-targets
+
+      - name: Test patch-builder
+        run: cargo test --manifest-path launcher/patch-builder/Cargo.toml --all-targets
 
       - name: Build patch-builder
         run: cargo build --manifest-path launcher/patch-builder/Cargo.toml --release
