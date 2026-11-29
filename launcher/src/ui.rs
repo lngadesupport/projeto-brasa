@@ -973,13 +973,10 @@ fn paint_home_dashboard(
             if i == 0 && !installed { pale } else { gold },
         );
         painter.text(
-            Rect::from_min_max(
-                Pos2::new(card.left() + 10.0, card.top() + 47.0),
-                Pos2::new(card.right() - 8.0, card.bottom() - 5.0),
-            ),
-            egui::Align2::LEFT_TOP,
+            Pos2::new(card.left() + 10.0, card.top() + 54.0),
+            egui::Align2::LEFT_CENTER,
             *description,
-            FontId::proportional((bounds.width() * 0.0067).clamp(8.0, 10.0)),
+            FontId::proportional((bounds.width() * 0.0064).clamp(7.5, 9.0)),
             muted,
         );
     }
@@ -994,13 +991,10 @@ fn paint_home_dashboard(
     );
     let detail = if !status.trim().is_empty() { status } else if installed { "Instalação pronta para iniciar." } else { "Configure a pasta do jogo pela engrenagem." };
     painter.text(
-        Rect::from_min_max(
-            Pos2::new(x, detail_top + 24.0),
-            Pos2::new(right, inset.bottom() - 10.0),
-        ),
-        egui::Align2::LEFT_TOP,
+        Pos2::new(x, detail_top + 31.0),
+        egui::Align2::LEFT_CENTER,
         detail,
-        FontId::proportional((bounds.width() * 0.008).clamp(9.0, 12.0)),
+        FontId::proportional((bounds.width() * 0.0072).clamp(8.5, 10.5)),
         pale,
     );
 
