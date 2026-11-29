@@ -9,6 +9,14 @@ use anyhow::Result;
 use eframe::egui;
 
 fn main() -> Result<()> {
+    let hash_workers = std::thread::available_parallelism()
+        .map(|count| count.get().min(4))
+        .unwrap_or(2);
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(hash_workers)
+        .thread_name(|index| format!("ashen-hash-{index}"))
+        .build_global();
+
     let core = backend::LauncherCore::open()?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
