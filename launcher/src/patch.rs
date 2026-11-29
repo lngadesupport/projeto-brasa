@@ -12,7 +12,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::{AtomicU64, AtomicUsize, Ordering}},
     time::Duration,
 };
 use tokio::sync::{Semaphore, mpsc::UnboundedSender};
@@ -156,13 +156,14 @@ impl PatchEngine {
 
         let all_unique: HashSet<String> = changed.iter()
             .flat_map(|file| file.chunks.iter().cloned()).collect();
-        let total_chunks = all_unique.len();
-        let total_compressed_bytes: u64 = all_unique.iter()
+        let total_chunks: usize = changed.iter().map(|file| file.chunks.len()).sum();
+        let total_compressed_bytes: u64 = changed.iter()
+            .flat_map(|file| file.chunks.iter())
             .filter_map(|hash| chunk_map.get(hash))
             .map(|chunk| chunk.compressed_size)
             .sum();
-        let mut received_chunks = 0usize;
-        let mut received_bytes = 0u64;
+        let received_chunks = Arc::new(AtomicUsize::new(0));
+        let received_bytes = Arc::new(AtomicU64::new(0));
 
         for entry in changed {
             let safe_target = safe_target(&root, &entry.path)?;
@@ -171,6 +172,8 @@ impl PatchEngine {
             let chunks = chunk_map.clone();
             let permits = semaphore.clone();
             let progress = progress_tx.clone();
+            let chunks_done = received_chunks.clone();
+            let bytes_done = received_bytes.clone();
             let current_file = entry.path.clone();
 
             let raw_chunks: Vec<Vec<u8>> = futures_util::stream::iter(entry.chunks.iter().cloned())
@@ -180,6 +183,8 @@ impl PatchEngine {
                     let chunks = chunks.clone();
                     let permits = permits.clone();
                     let progress = progress.clone();
+                    let chunks_done = chunks_done.clone();
+                    let bytes_done = bytes_done.clone();
                     let current_file = current_file.clone();
                     async move {
                         let _permit = permits.acquire_owned().await?;
@@ -188,10 +193,12 @@ impl PatchEngine {
                             .clone();
                         let cache_path = store.cached_chunk_path(&hash);
                         let raw = obtain_chunk(&client, &store, &cache_path, &meta).await?;
+                        let completed = chunks_done.fetch_add(1, Ordering::Relaxed) + 1;
+                        let received = bytes_done.fetch_add(meta.compressed_size, Ordering::Relaxed) + meta.compressed_size;
                         let _ = progress.send(PatchProgress {
-                            current_chunk: 0,
+                            current_chunk: completed.min(total_chunks),
                             total_chunks,
-                            received_bytes: meta.compressed_size,
+                            received_bytes: received.min(total_compressed_bytes),
                             total_compressed_bytes,
                             current_file,
                         });
@@ -206,8 +213,6 @@ impl PatchEngine {
             let mut assembled = Vec::with_capacity(capacity);
             for raw in raw_chunks {
                 assembled.extend_from_slice(&raw);
-                received_chunks += 1;
-                received_bytes = received_bytes.saturating_add(raw.len() as u64);
             }
             ensure!(
                 assembled.len() as u64 == entry.size,
@@ -217,9 +222,9 @@ impl PatchEngine {
 
             atomic_install(&safe_target, &assembled)?;
             let _ = progress_tx.send(PatchProgress {
-                current_chunk: received_chunks.min(total_chunks),
+                current_chunk: received_chunks.load(Ordering::Relaxed).min(total_chunks),
                 total_chunks,
-                received_bytes: received_bytes.min(total_compressed_bytes),
+                received_bytes: received_bytes.load(Ordering::Relaxed).min(total_compressed_bytes),
                 total_compressed_bytes,
                 current_file: entry.path.clone(),
             });
@@ -267,8 +272,14 @@ async fn obtain_chunk(
     temp_name.push(format!(".{}.tmp", std::process::id()));
     let temp = cache_path.with_file_name(temp_name);
     tokio::fs::write(&temp, &compressed).await?;
-    tokio::fs::rename(&temp, cache_path).await
-        .or_else(|_| async { tokio::fs::copy(&temp, cache_path).await?; tokio::fs::remove_file(&temp).await }.await)?;
+    match tokio::fs::rename(&temp, cache_path).await {
+        Ok(()) => {}
+        Err(_) if cache_path.is_file() => { let _ = tokio::fs::remove_file(&temp).await; }
+        Err(_) => {
+            tokio::fs::copy(&temp, cache_path).await?;
+            tokio::fs::remove_file(&temp).await?;
+        }
+    }
 
     store.mark_chunk_verified(&meta.hash, meta.size)?;
     Ok(raw)
