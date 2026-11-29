@@ -612,21 +612,114 @@ fn framed_panel(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn paint_architectural_border(ui: &egui::Ui) {
+    // Moldura de alvenaria: blocos de pedra escura, juntas profundas e
+    // chanfros em bronze envelhecido. Desenhada sobre a área útil do launcher.
     let rect = ui.max_rect();
     let painter = ui.painter();
-    let bronze = Color32::from_rgb(110, 83, 51);
-    let dark = Color32::from_rgb(34, 28, 22);
-    let inset = 7.0;
-    let corners = [
-        (rect.left_top() + Vec2::splat(inset), Vec2::new(24.0, 0.0), Vec2::new(0.0, 24.0)),
-        (rect.right_top() + Vec2::new(-inset, inset), Vec2::new(-24.0, 0.0), Vec2::new(0.0, 24.0)),
-        (rect.left_bottom() + Vec2::new(inset, -inset), Vec2::new(24.0, 0.0), Vec2::new(0.0, -24.0)),
-        (rect.right_bottom() - Vec2::splat(inset), Vec2::new(-24.0, 0.0), Vec2::new(0.0, -24.0)),
-    ];
-    for (origin, horizontal, vertical) in corners {
-        painter.line_segment([origin, origin + horizontal], Stroke::new(1.2, bronze));
-        painter.line_segment([origin, origin + vertical], Stroke::new(1.2, bronze));
-        painter.circle_filled(origin + horizontal * 0.45 + vertical * 0.45, 1.7, dark);
+    let stone_dark = Color32::from_rgb(25, 23, 21);
+    let stone_mid = Color32::from_rgb(48, 44, 39);
+    let stone_light = Color32::from_rgb(69, 62, 53);
+    let mortar = Color32::from_rgb(10, 9, 8);
+    let bronze = Color32::from_rgb(126, 94, 56);
+    let bronze_shadow = Color32::from_rgb(31, 24, 18);
+    let thickness = 23.0;
+    let inset = 2.0;
+
+    // Fundo escuro sob as pedras e filete interno chanfrado.
+    painter.rect_filled(rect, 0.0, mortar);
+    let inner = rect.shrink(thickness);
+    painter.rect_stroke(
+        inner.shrink(2.0),
+        0.0,
+        Stroke::new(2.0, bronze_shadow),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        inner.shrink(4.0),
+        0.0,
+        Stroke::new(1.0, bronze),
+        egui::StrokeKind::Inside,
+    );
+
+    // Fiadas horizontais com juntas alternadas, como blocos de cantaria.
+    let mut x = rect.left() + thickness;
+    let mut index = 0usize;
+    while x < rect.right() - thickness {
+        let width = [66.0, 82.0, 72.0, 91.0][index % 4];
+        let top = Rect::from_min_max(
+            Pos2::new(x, rect.top() + inset),
+            Pos2::new((x + width).min(rect.right() - thickness), rect.top() + thickness - 2.0),
+        );
+        let bottom = Rect::from_min_max(
+            Pos2::new(x, rect.bottom() - thickness + 2.0),
+            Pos2::new((x + width).min(rect.right() - thickness), rect.bottom() - inset),
+        );
+        for (block, shade) in [(top, stone_mid), (bottom, stone_dark)] {
+            painter.rect_filled(block, 2.0, shade);
+            painter.line_segment(
+                [block.left_top() + Vec2::new(3.0, 2.0), block.right_top() + Vec2::new(-3.0, 2.0)],
+                Stroke::new(1.0, stone_light),
+            );
+            painter.line_segment(
+                [block.left_bottom(), block.right_bottom()],
+                Stroke::new(1.0, mortar),
+            );
+        }
+        x += width + 3.0;
+        index += 1;
+    }
+
+    // Colunas laterais de pedra, com juntas em alturas desencontradas.
+    let mut y = rect.top() + thickness;
+    let mut row = 0usize;
+    while y < rect.bottom() - thickness {
+        let height = [58.0, 74.0, 63.0, 81.0][row % 4];
+        for (left, right) in [
+            (
+                Rect::from_min_max(
+                    Pos2::new(rect.left() + inset, y),
+                    Pos2::new(rect.left() + thickness - 2.0, (y + height).min(rect.bottom() - thickness)),
+                ),
+                Rect::from_min_max(
+                    Pos2::new(rect.right() - thickness + 2.0, y),
+                    Pos2::new(rect.right() - inset, (y + height).min(rect.bottom() - thickness)),
+                ),
+            ),
+        ] {
+            for (block, shade) in [(left, stone_dark), (right, stone_mid)] {
+                painter.rect_filled(block, 2.0, shade);
+                painter.line_segment(
+                    [block.left_top() + Vec2::new(2.0, 3.0), block.left_bottom() + Vec2::new(2.0, -3.0)],
+                    Stroke::new(1.0, stone_light),
+                );
+                painter.line_segment(
+                    [block.right_top(), block.right_bottom()],
+                    Stroke::new(1.0, mortar),
+                );
+            }
+        }
+        y += height + 3.0;
+        row += 1;
+    }
+
+    // Cunhais reforçados: placas maiores e rebites discretos.
+    for corner in [
+        Rect::from_min_size(rect.left_top(), Vec2::splat(thickness + 2.0)),
+        Rect::from_min_size(rect.right_top() - Vec2::new(thickness + 2.0, 0.0), Vec2::splat(thickness + 2.0)),
+        Rect::from_min_size(rect.left_bottom() - Vec2::new(0.0, thickness + 2.0), Vec2::splat(thickness + 2.0)),
+        Rect::from_min_size(rect.right_bottom() - Vec2::splat(thickness + 2.0), Vec2::splat(thickness + 2.0)),
+    ] {
+        painter.rect_filled(corner, 2.0, stone_mid);
+        painter.rect_stroke(corner.shrink(3.0), 1.0, Stroke::new(1.5, bronze), egui::StrokeKind::Inside);
+        for point in [
+            corner.left_top() + Vec2::splat(6.0),
+            corner.right_top() + Vec2::new(-6.0, 6.0),
+            corner.left_bottom() + Vec2::new(6.0, -6.0),
+            corner.right_bottom() - Vec2::splat(6.0),
+        ] {
+            painter.circle_filled(point, 1.7, bronze);
+            painter.circle_stroke(point, 2.8, Stroke::new(0.7, bronze_shadow));
+        }
     }
 }
 
