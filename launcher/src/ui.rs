@@ -27,6 +27,7 @@ enum UiMessage {
 
 pub struct LauncherApp {
     core: Arc<LauncherCore>,
+    ctx: egui::Context,
     runtime: Runtime,
     tx: UnboundedSender<UiMessage>,
     rx: UnboundedReceiver<UiMessage>,
@@ -59,6 +60,7 @@ impl LauncherApp {
 
         let mut app = Self {
             core,
+            ctx: cc.egui_ctx.clone(),
             runtime,
             tx,
             rx,
@@ -96,9 +98,11 @@ impl LauncherApp {
     fn refresh_connection(&mut self) {
         let core = self.core.clone();
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         self.runtime.spawn(async move {
             let result = core.check_connection().await.map_err(|error| error.to_string());
             let _ = tx.send(UiMessage::Connection(result));
+            ctx.request_repaint();
         });
     }
 
@@ -111,9 +115,11 @@ impl LauncherApp {
         self.status = "Consultando manifesto remoto…".to_owned();
         let core = self.core.clone();
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         self.runtime.spawn(async move {
             let result = core.check_updates().await.map_err(|error| error.to_string());
             let _ = tx.send(UiMessage::UpdateCheck(result));
+            ctx.request_repaint();
         });
     }
 
@@ -128,16 +134,20 @@ impl LauncherApp {
         let tx = self.tx.clone();
         let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
         let progress_to_ui = tx.clone();
+        let progress_ctx = self.ctx.clone();
         self.runtime.spawn(async move {
             while let Some(progress) = progress_rx.recv().await {
                 if progress_to_ui.send(UiMessage::Progress(progress)).is_err() {
                     break;
                 }
+                progress_ctx.request_repaint();
             }
         });
+        let complete_ctx = self.ctx.clone();
         self.runtime.spawn(async move {
             let result = core.install_updates(progress_tx).await.map_err(|error| error.to_string());
             let _ = tx.send(UiMessage::InstallComplete(result));
+            complete_ctx.request_repaint();
         });
     }
 
@@ -520,7 +530,7 @@ impl eframe::App for LauncherApp {
             });
 
         if self.ambient_effects && self.tab == Tab::Home {
-            ctx.request_repaint_after(Duration::from_millis(70));
+            ctx.request_repaint_after(Duration::from_millis(150));
         }
     }
 }
