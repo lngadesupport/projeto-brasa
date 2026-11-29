@@ -21,8 +21,8 @@ fn main() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ASHEN FALL — Launcher")
-            .with_inner_size([1280.0, 720.0])
-            .with_min_inner_size([900.0, 600.0])
+            .with_inner_size([1280.0, 714.0])
+            .with_min_inner_size([900.0, 503.0])
             .with_decorations(false)
             .with_resizable(true)
             .with_transparent(false),
