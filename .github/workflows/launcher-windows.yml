@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - "feature/**"
     paths:
       - "launcher/**"
       - ".github/workflows/launcher-windows.yml"
@@ -12,6 +11,10 @@ on:
     paths:
       - "launcher/**"
       - ".github/workflows/launcher-windows.yml"
+
+concurrency:
+  group: launcher-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
