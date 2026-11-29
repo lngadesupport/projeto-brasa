@@ -176,7 +176,8 @@ impl PatchEngine {
             let bytes_done = received_bytes.clone();
             let current_file = entry.path.clone();
 
-            let raw_chunks: Vec<Vec<u8>> = futures_util::stream::iter(entry.chunks.iter().cloned())
+            let unique_file_chunks: HashSet<String> = entry.chunks.iter().cloned().collect();
+            let raw_chunks: HashMap<String, Vec<u8>> = futures_util::stream::iter(unique_file_chunks)
                 .map(|hash| {
                     let client = client.clone();
                     let store = cache_store.clone();
@@ -202,17 +203,19 @@ impl PatchEngine {
                             total_compressed_bytes,
                             current_file,
                         });
-                        Ok::<Vec<u8>, anyhow::Error>(raw)
+                        Ok::<(String, Vec<u8>), anyhow::Error>((hash, raw))
                     }
                 })
                 .buffered(8)
                 .try_collect()
                 .await?;
 
-            let capacity = raw_chunks.iter().map(Vec::len).sum();
+            let capacity = raw_chunks.values().map(Vec::len).sum();
             let mut assembled = Vec::with_capacity(capacity);
-            for raw in raw_chunks {
-                assembled.extend_from_slice(&raw);
+            for hash in &entry.chunks {
+                let raw = raw_chunks.get(hash)
+                    .ok_or_else(|| anyhow!("Chunk ausente durante reconstrução: {hash}"))?;
+                assembled.extend_from_slice(raw);
             }
             ensure!(
                 assembled.len() as u64 == entry.size,
