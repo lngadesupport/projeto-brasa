@@ -659,7 +659,7 @@ impl eframe::App for LauncherApp {
                 .fixed_size(Vec2::new(540.0, 300.0))
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .frame(
-                    egui::Frame::window(&ctx.style())
+                    egui::Frame::new()
                         .fill(Color32::from_rgb(20, 16, 13))
                         .stroke(Stroke::new(1.5, Color32::from_rgb(137, 95, 55)))
                         .inner_margin(egui::Margin::same(18)),
@@ -842,7 +842,7 @@ fn paint_asset_progress(
     }
 
     let caption = if busy {
-        if let Some(p) = progress {
+        if progress.is_some() {
             let pct = fraction.unwrap_or(0.0) * 100.0;
             format!("ATUALIZANDO · {pct:.0}%")
         } else {
