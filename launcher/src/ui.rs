@@ -6,7 +6,7 @@ use crate::{
 use eframe::egui::{self, Align, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
-    runtime::Runtime,
+    runtime::{Builder, Runtime},
     sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
 };
 
@@ -55,7 +55,12 @@ impl LauncherApp {
             executable: None,
         });
         let (tx, rx) = mpsc::unbounded_channel();
-        let runtime = Runtime::new().expect("Não foi possível inicializar o runtime Tokio");
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("ashen-net")
+            .enable_all()
+            .build()
+            .expect("Não foi possível inicializar o runtime Tokio");
         let logo = load_official_logo(&cc.egui_ctx);
 
         let mut app = Self {
