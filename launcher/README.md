@@ -39,6 +39,8 @@ O repositório inicial estava vazio e não continha o asset da logo. O launcher 
 - GUI nativa Rust com egui/eframe e WGPU.
 - Tokio para rede e tarefas assíncronas; Rayon para hashing paralelo de chunks locais.
 - FastCDC 2020 para manter limites de chunk estáveis quando bytes são inseridos ou removidos.
+- Até oito downloads concorrentes; reconstrução em streaming para arquivo temporário, mantendo apenas blocos limitados em memória.
+- Primeira instalação suportada: defina uma pasta de destino (pode ainda não existir), configure o manifesto HTTPS e use INSTALAR JOGO.
 - BLAKE3 para integridade; Zstandard para compressão.
 - memmap2 para mapear arquivos grandes durante a verificação.
 - SQLite em WAL para configurações e registros de chunks validados.
