@@ -42,6 +42,8 @@ pub struct LauncherApp {
     update_report: Option<UpdateReport>,
     patch_progress: Option<PatchProgress>,
     logo: Option<egui::TextureHandle>,
+    shell: egui::TextureHandle,
+    settings_open: bool,
     maximized: bool,
 }
 
@@ -62,6 +64,7 @@ impl LauncherApp {
             .build()
             .expect("Não foi possível inicializar o runtime Tokio");
         let logo = load_official_logo(&cc.egui_ctx);
+        let shell = load_shell(&cc.egui_ctx);
 
         let mut app = Self {
             core,
@@ -82,6 +85,8 @@ impl LauncherApp {
             update_report: None,
             patch_progress: None,
             logo,
+            shell,
+            settings_open: false,
             maximized: false,
         };
         app.refresh_connection();
@@ -240,6 +245,7 @@ impl LauncherApp {
                 }
                 UiMessage::InstallComplete(result) => {
                     self.busy = false;
+                    self.patch_progress = None;
                     match result {
                         Ok(()) => self.status = "Atualização concluída e arquivos instalados".to_owned(),
                         Err(error) => self.status = format!("Falha na atualização: {error}"),
@@ -551,26 +557,147 @@ impl eframe::App for LauncherApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_messages(&ctx);
-        self.title_bar(ui);
-        self.status_bar(ui);
 
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(Color32::from_rgb(9, 8, 7)).inner_margin(0.0))
-            .show(ui, |ui| {
-                match self.tab {
-                    Tab::Home => self.home_view(ui),
-                    Tab::Notes => self.notes_view(ui),
-                    Tab::Files => self.files_view(ui),
-                    Tab::Settings => self.settings_view(ui),
-                }
-                paint_architectural_border(ui);
-            });
+        let screen = ui.max_rect();
+        let painter = ui.painter();
+        painter.image(
+            self.shell.id(),
+            screen,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+
+        // A arte enviada já contém a janela inteira. As respostas invisíveis
+        // ficam alinhadas sobre os controles gravados na própria imagem.
+        let drag_area = shell_zone(screen, 0.12, 0.10, 0.62, 0.72);
+        let drag = ui.interact(drag_area, egui::Id::new("ashen-shell-drag"), Sense::drag());
+        if drag.drag_started_by(egui::PointerButton::Primary) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+
+        let gear = ui.interact(
+            shell_zone(screen, 0.025, 0.045, 0.085, 0.145),
+            egui::Id::new("ashen-shell-settings"),
+            Sense::click(),
+        );
+        if gear.clicked() {
+            self.settings_open = true;
+        }
+
+        let update = ui.interact(
+            shell_zone(screen, 0.765, 0.715, 0.205, 0.09),
+            egui::Id::new("ashen-shell-update"),
+            Sense::click(),
+        );
+        if update.clicked() && !self.busy {
+            if self.update_report.as_ref().is_some_and(|report| report.changed_files > 0) {
+                self.install_updates();
+            } else {
+                self.check_updates();
+            }
+        }
+
+        let play = ui.interact(
+            shell_zone(screen, 0.755, 0.80, 0.225, 0.17),
+            egui::Id::new("ashen-shell-play"),
+            Sense::click(),
+        );
+        if play.clicked() && !self.busy {
+            if self.installation.installed {
+                self.play_game();
+            } else {
+                self.status = "Selecione a pasta do jogo nas configurações.".to_owned();
+                self.settings_open = true;
+            }
+        }
+
+        let minimize = ui.interact(
+            shell_zone(screen, 0.86, 0.045, 0.033, 0.065),
+            egui::Id::new("ashen-shell-minimize"),
+            Sense::click(),
+        );
+        if minimize.clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+
+        let maximize = ui.interact(
+            shell_zone(screen, 0.895, 0.045, 0.035, 0.065),
+            egui::Id::new("ashen-shell-maximize"),
+            Sense::click(),
+        );
+        if maximize.clicked() {
+            self.maximized = !self.maximized;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.maximized));
+        }
+
+        let close = ui.interact(
+            shell_zone(screen, 0.932, 0.045, 0.04, 0.065),
+            egui::Id::new("ashen-shell-close"),
+            Sense::click(),
+        );
+        if close.clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        paint_asset_progress(
+            ui,
+            screen,
+            self.shell.id(),
+            self.busy,
+            self.patch_progress.as_ref(),
+            self.installation.installed,
+            self.update_report.as_ref(),
+        );
+
+        if self.settings_open {
+            let mut open = self.settings_open;
+            egui::Window::new("CONFIGURAÇÕES")
+                .id(egui::Id::new("ashen-settings-dialog"))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .fixed_size(Vec2::new(540.0, 300.0))
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .frame(
+                    egui::Frame::window(&ctx.style())
+                        .fill(Color32::from_rgb(20, 16, 13))
+                        .stroke(Stroke::new(1.5, Color32::from_rgb(137, 95, 55)))
+                        .inner_margin(egui::Margin::same(18)),
+                )
+                .show(&ctx, |ui| {
+                    ui.label(RichText::new("PASTA DE INSTALAÇÃO").size(10.0)
+                        .color(Color32::from_rgb(205, 166, 107)));
+                    ui.horizontal(|ui| {
+                        ui.add_sized([390.0, 30.0], egui::TextEdit::singleline(&mut self.game_dir_input));
+                        if ui.button("PROCURAR").clicked() {
+                            self.choose_game_folder();
+                        }
+                    });
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("ENDEREÇO DO MANIFESTO DE ATUALIZAÇÃO").size(10.0)
+                        .color(Color32::from_rgb(205, 166, 107)));
+                    ui.add_sized(
+                        [480.0, 30.0],
+                        egui::TextEdit::singleline(&mut self.manifest_url_input)
+                            .hint_text("https://servidor/ashen/manifest.json"),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("SALVAR").clicked() {
+                            self.save_settings();
+                        }
+                        if ui.button("FECHAR").clicked() {
+                            open = false;
+                        }
+                        ui.label(RichText::new(&self.status).size(10.0)
+                            .color(Color32::from_rgb(166, 145, 116)));
+                    });
+                });
+            self.settings_open = open;
+        }
 
         if self.busy {
-            // Atualiza as listras de brasa em ~30 FPS durante verificações e downloads.
             ctx.request_repaint_after(Duration::from_millis(33));
-        } else if self.ambient_effects && self.tab == Tab::Home {
-            ctx.request_repaint_after(Duration::from_millis(150));
         }
     }
 }
@@ -634,6 +761,109 @@ fn animated_ember_progress(
         caption,
         FontId::proportional(10.0),
         Color32::from_rgb(255, 220, 170),
+    );
+}
+
+
+/// Hotspot expresso em coordenadas proporcionais à arte final 2048×1143.
+fn shell_zone(bounds: Rect, x: f32, y: f32, width: f32, height: f32) -> Rect {
+    Rect::from_min_max(
+        Pos2::new(bounds.left() + bounds.width() * x, bounds.top() + bounds.height() * y),
+        Pos2::new(bounds.left() + bounds.width() * (x + width), bounds.top() + bounds.height() * (y + height)),
+    )
+}
+
+fn load_shell(ctx: &egui::Context) -> egui::TextureHandle {
+    let bytes = include_bytes!("../assets/ashen-fall-shell.jpg");
+    let decoded = image::load_from_memory(bytes)
+        .expect("A arte da interface ASHEN FALL está inválida")
+        .to_rgba8();
+    let size = [decoded.width() as usize, decoded.height() as usize];
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, decoded.as_raw());
+    ctx.load_texture("ashen-fall-user-shell", image, egui::TextureOptions::LINEAR)
+}
+
+/// O preenchimento usa as chamas já presentes na própria arte enviada.
+/// O recorte é reaproveitado como sprite e se desloca durante o download.
+fn paint_asset_progress(
+    ui: &egui::Ui,
+    bounds: Rect,
+    texture: egui::TextureId,
+    busy: bool,
+    progress: Option<&PatchProgress>,
+    installed: bool,
+    report: Option<&UpdateReport>,
+) {
+    let painter = ui.painter();
+    let bar = shell_zone(bounds, 0.078, 0.889, 0.665, 0.047).shrink2(Vec2::new(4.0, 3.0));
+    painter.rect_filled(bar, 0.0, Color32::from_rgb(12, 10, 9));
+
+    let fraction = progress.map(|p| {
+        if p.total_compressed_bytes == 0 { 0.0 }
+        else { (p.received_bytes as f32 / p.total_compressed_bytes as f32).clamp(0.0, 1.0) }
+    });
+    let time = ui.ctx().input(|i| i.time);
+    let moving_width = bar.width() * 0.19;
+    let fill_right = if let Some(value) = fraction {
+        bar.left() + bar.width() * value
+    } else if busy {
+        let offset = ((time * 0.26) % 1.0) as f32;
+        bar.left() + (bar.width() + moving_width) * offset
+    } else {
+        bar.left()
+    };
+    let fill = if fraction.is_some() {
+        Rect::from_min_max(bar.left_top(), Pos2::new(fill_right, bar.bottom()))
+    } else if busy {
+        Rect::from_min_max(
+            Pos2::new((fill_right - moving_width).max(bar.left()), bar.top()),
+            Pos2::new(fill_right.min(bar.right()), bar.bottom()),
+        )
+    } else {
+        Rect::NOTHING
+    };
+
+    if busy && !fill.is_negative() && fill.is_positive() {
+        let clip = painter.with_clip_rect(fill.intersect(bar));
+        let uv = Rect::from_min_max(
+            Pos2::new(0.079, 0.887),
+            Pos2::new(0.112, 0.930),
+        );
+        let sprite_size = Vec2::new(bar.height() * 1.42, bar.height() * 0.94);
+        let mut x = bar.left() - sprite_size.x + (time * 50.0) as f32 % (sprite_size.x * 0.75);
+        while x < fill.right() {
+            let sprite = Rect::from_min_size(
+                Pos2::new(x, bar.top() + (bar.height() - sprite_size.y) * 0.5),
+                sprite_size,
+            );
+            clip.image(texture, sprite, uv, Color32::WHITE);
+            x += sprite_size.x * 0.82;
+        }
+    }
+
+    let caption = if busy {
+        if let Some(p) = progress {
+            let pct = fraction.unwrap_or(0.0) * 100.0;
+            format!("ATUALIZANDO · {pct:.0}%")
+        } else {
+            "VERIFICANDO ATUALIZAÇÃO…".to_owned()
+        }
+    } else if report.is_some_and(|r| r.changed_files > 0) {
+        "ATUALIZAÇÃO DISPONÍVEL · CLIQUE VERIFICAR".to_owned()
+    } else if installed {
+        "PRONTO PARA JOGAR".to_owned()
+    } else {
+        "CONFIGURE A INSTALAÇÃO NA ENGRENAGEM".to_owned()
+    };
+
+    let plaque = shell_zone(bounds, 0.348, 0.832, 0.285, 0.043).shrink2(Vec2::new(7.0, 4.0));
+    painter.rect_filled(plaque, 1.0, Color32::from_rgba_unmultiplied(14, 10, 8, 236));
+    painter.text(
+        plaque.center(),
+        egui::Align2::CENTER_CENTER,
+        caption,
+        FontId::proportional((bounds.width() * 0.009).clamp(9.0, 13.0)),
+        Color32::from_rgb(237, 192, 135),
     );
 }
 
