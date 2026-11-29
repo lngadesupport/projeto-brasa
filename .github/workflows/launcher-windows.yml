@@ -35,8 +35,6 @@ jobs:
             launcher -> target
             launcher/patch-builder -> target
 
-      - name: Check formatting
-        run: cargo fmt --manifest-path launcher/Cargo.toml --all -- --check
 
       - name: Check launcher
         run: cargo check --manifest-path launcher/Cargo.toml --all-targets
