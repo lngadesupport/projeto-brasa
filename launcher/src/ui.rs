@@ -823,7 +823,7 @@ fn paint_native_controls(
         pale,
     );
 
-    let title = shell_zone(bounds, 0.83, 0.045, 0.135, 0.065);
+    let title = shell_zone(bounds, 0.40, 0.045, 0.33, 0.065);
     painter.text(
         title.center(),
         egui::Align2::CENTER_CENTER,
